@@ -23,6 +23,7 @@ type replayResultMsg struct {
 	res      replay.Result
 	err      error
 	resigned string
+	edit     *pendingEdit
 }
 
 // editorDoneMsg is sent after $EDITOR exits; body is the edited payload.
@@ -32,8 +33,8 @@ type editorDoneMsg struct {
 	err  error
 }
 
-// toastExpiredMsg clears the status-line toast.
-type toastExpiredMsg struct{}
+// toastExpiredMsg identifies the status-line toast whose timer expired.
+type toastExpiredMsg struct{ toast *toast }
 
 // oscMsg carries a raw terminal escape sequence (OSC52 clipboard writes)
 // that View must emit exactly once.
@@ -89,8 +90,12 @@ const (
 
 // pendingEdit holds an edited delivery awaiting confirmation in modeDiff.
 type pendingEdit struct {
-	orig delivery.Delivery
-	next delivery.Delivery
+	orig        delivery.Delivery
+	next        delivery.Delivery
+	scroll      int
+	reviewWidth int
+	reviewLines []string
+	reviewable  bool
 }
 
 // pendingReplay binds confirmation to the captured request and target.

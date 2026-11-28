@@ -1,6 +1,7 @@
 package ui
 
 import (
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -79,6 +80,14 @@ func sendKey(t *testing.T, m *Model, s string) tea.Cmd {
 	model, cmd := m.Update(key)
 	*m = *model.(*Model)
 	return cmd
+}
+
+func TestCopyCurlWarnsForBinaryBody(t *testing.T) {
+	m := newTestApp(t, []delivery.Delivery{testDelivery("POST", "/hooks/binary", "a\x00b")})
+	sendKey(t, m, "c")
+	if m.toast == nil || m.toast.kind != toastWarn || !strings.Contains(m.toast.text, "binary body (3 bytes)") {
+		t.Fatalf("expected a binary body warning, got %+v", m.toast)
+	}
 }
 
 func TestBootRendersFrame(t *testing.T) {
@@ -247,6 +256,56 @@ func TestReplayWithoutTargetWarns(t *testing.T) {
 	}
 }
 
+func TestTargetPromptRejectsQueryAndKeepsPreviousTarget(t *testing.T) {
+	m := newTestApp(t, nil)
+	m.target = "http://localhost:3000/api"
+	var saved bool
+	m.cfg.TargetSave = func(string) error { saved = true; return nil }
+	sendKey(t, m, "t")
+	m.input = newInput("target", "http://localhost:3000/api?tenant=demo")
+	sendKey(t, m, "enter")
+	if m.mode != modeTarget || m.target != "http://localhost:3000/api" || saved {
+		t.Fatal("invalid input should stay editable without replacing the saved target")
+	}
+	if m.toast == nil || !strings.Contains(m.toast.text, "without a query or fragment") {
+		t.Fatal("target prompt should explain why the URL was rejected")
+	}
+}
+
+func TestClearingReplayTargetPersistsEmptyValue(t *testing.T) {
+	m := newTestApp(t, nil)
+	m.target = "https://example.test"
+	saved := m.target
+	m.cfg.TargetSave = func(target string) error { saved = target; return nil }
+	sendKey(t, m, "t")
+	m.input = newInput("target", "")
+	sendKey(t, m, "enter")
+	if m.target != "" || saved != "" || m.mode != modeNormal {
+		t.Fatalf("clear left target %q, saved target %q and mode %v", m.target, saved, m.mode)
+	}
+}
+
+func TestFailedTargetSaveKeepsActiveTargetAndInput(t *testing.T) {
+	m := newTestApp(t, nil)
+	m.target = "http://localhost:3000"
+	sendKey(t, m, "t")
+	const nextTarget = "http://localhost:3001"
+	m.input = newInput("target", nextTarget)
+	m.cfg.TargetSave = func(string) error { return errors.New("disk full") }
+	sendKey(t, m, "enter")
+	if m.mode != modeTarget || m.target != "http://localhost:3000" || m.input.Value() != nextTarget {
+		t.Fatal("failed save should preserve both the active target and the editable input")
+	}
+	if m.toast == nil || m.toast.kind != toastBad || m.toast.text != "disk full" {
+		t.Fatal("failed save should display the underlying error")
+	}
+	m.cfg.TargetSave = func(string) error { return nil }
+	sendKey(t, m, "enter")
+	if m.target != nextTarget || m.mode != modeNormal {
+		t.Fatal("retry should apply the target after a successful save")
+	}
+}
+
 func TestReplayRoundTrip(t *testing.T) {
 	var gotReq *http.Request
 	var gotBody []byte
@@ -309,6 +368,94 @@ func TestEditorDoneEntersDiffAndDiscard(t *testing.T) {
 	sendKey(t, m, "esc")
 	if m.mode != modeNormal || m.pending != nil {
 		t.Error("esc should discard the edit")
+	}
+}
+
+func TestDiffReviewScrollsToEditsBelowFirstPage(t *testing.T) {
+	before := strings.Repeat("unchanged\n", 50)
+	in := testDelivery("POST", "/hook", before+"old value")
+	m := newTestApp(t, []delivery.Delivery{in})
+	m.Update(editorDoneMsg{d: in, body: []byte(before + "new value")})
+	if strings.Contains(m.bodyView(), "+new value") {
+		t.Fatal("test edit should start below the first page")
+	}
+	for range 3 {
+		sendKey(t, m, "pgdown")
+		m.bodyView()
+	}
+	if view := m.bodyView(); !strings.Contains(view, "+new value") || !strings.Contains(view, "diff review") {
+		t.Fatal("paging should reveal the edit and keep the title visible")
+	}
+	for range 3 {
+		sendKey(t, m, "pgup")
+	}
+	if !strings.Contains(m.bodyView(), "--- received") {
+		t.Fatal("paging up should return to the start of the review")
+	}
+}
+
+func TestDiffReviewBlocksAnOversizedDiff(t *testing.T) {
+	in := testDelivery("POST", "/hook", "before")
+	m := newTestApp(t, []delivery.Delivery{in})
+	m.target = "http://localhost:3000"
+	m.Update(editorDoneMsg{d: in, body: []byte(strings.Repeat("after\n", maxDiffLines+1))})
+	if !strings.Contains(m.bodyView(), "Replay unavailable") || strings.Contains(m.hints(), "send edited") {
+		t.Fatal("oversized reviews should explain that replay is unavailable")
+	}
+	sendKey(t, m, "s")
+	if m.mode != modeDiff || m.pending == nil || m.toast == nil || !strings.Contains(m.toast.text, "diff too large") {
+		t.Fatal("send should leave an oversized draft in review with an explanation")
+	}
+}
+
+func TestDiffReviewShowsTrailingNewlineChanges(t *testing.T) {
+	in := testDelivery("POST", "/hook", "value")
+	m := newTestApp(t, []delivery.Delivery{in})
+	m.Update(editorDoneMsg{d: in, body: []byte("value\n")})
+	if !strings.Contains(m.bodyView(), "\n│+") {
+		t.Fatal("adding a trailing newline should appear as an added line")
+	}
+}
+
+func TestDiffReviewEscapesControlsInEveryLineType(t *testing.T) {
+	m := newTestApp(t, nil)
+	view, _ := renderDiff(m.st, []byte("context\a\nold\u009b"), []byte("context\a\nnew\xff"), 72)
+	if !strings.Contains(view, ` context\x07`) || !strings.Contains(view, `-old\x9b`) || !strings.Contains(view, `+new\xff`) {
+		t.Fatalf("diff should show printable escapes: %q", view)
+	}
+	if strings.ContainsAny(view, "\a\u009b") || strings.Contains(view, "\xff") {
+		t.Fatalf("diff emitted raw control or invalid UTF-8: %q", view)
+	}
+}
+
+func TestDiffValidationPreservesDraftWhileSettingTarget(t *testing.T) {
+	in := testDelivery("POST", "/hook", `{"before":true}`)
+	m := newTestApp(t, []delivery.Delivery{in})
+	m.Update(editorDoneMsg{d: in, body: []byte(`{"after":true}`)})
+	draft := m.pending
+	sendKey(t, m, "s")
+	if m.mode != modeDiff || m.pending != draft || m.toast == nil || !strings.Contains(m.toast.text, "no replay target") {
+		t.Fatal("missing target should preserve the draft and explain the problem")
+	}
+	sendKey(t, m, "t")
+	sendKey(t, m, "esc")
+	if m.mode != modeDiff || m.pending != draft {
+		t.Fatal("canceling target entry should return to the same draft")
+	}
+	sendKey(t, m, "t")
+	m.input = newInput("target", "http://localhost:3000")
+	sendKey(t, m, "enter")
+	if m.mode != modeDiff || m.pending != draft {
+		t.Fatal("saving a target should return to the same draft")
+	}
+	m.cfg.SignProvider = "stripe"
+	sendKey(t, m, "s")
+	if m.mode != modeDiff || m.pending != draft || m.toast == nil || !strings.Contains(m.toast.text, "HOOKLINE_SIGN_SECRET") {
+		t.Fatal("missing secret should preserve the draft and explain the problem")
+	}
+	m.cfg.SignSecret = "test-secret"
+	if cmd := sendKey(t, m, "s"); cmd == nil || m.mode != modeNormal || m.pending != nil {
+		t.Fatal("valid submission should schedule replay and consume the draft")
 	}
 }
 
@@ -582,6 +729,60 @@ func TestNewSeedsSessionBytes(t *testing.T) {
 	}
 }
 
+func TestClearReleasesStartupHistoryReferences(t *testing.T) {
+	d := testDelivery("POST", "/startup", strings.Repeat("x", 1<<20))
+	m := newTestApp(t, []delivery.Delivery{d})
+	if len(m.visible()) != 1 || m.cfg.Initial != nil {
+		t.Fatal("startup payload should only be retained in active history and its view cache")
+	}
+	sendKey(t, m, "x")
+	sendKey(t, m, "y")
+	if m.items != nil || m.visibleItems != nil || m.cfg.Initial != nil || m.sessionBytes != 0 {
+		t.Fatal("clearing should release all retained startup delivery references")
+	}
+}
+
+func TestEmptyDeliveryBurstKeepsBoundedNewestHistory(t *testing.T) {
+	m := newTestApp(t, nil)
+	const total = 10000
+	for i := 0; i < total; i++ {
+		id := fmt.Sprintf("empty-%d", i)
+		m.Update(CaptureEvent{Delivery: delivery.Delivery{ID: id}})
+	}
+	if len(m.items) != maxSessionItems || m.sessionBytes != 0 || len(m.list.unread) != maxSessionItems {
+		t.Fatalf("retained %d items, %d bytes and %d unread markers", len(m.items), m.sessionBytes, len(m.list.unread))
+	}
+	for i, d := range m.items {
+		if want := fmt.Sprintf("empty-%d", total-1-i); d.ID != want {
+			t.Fatalf("item %d = %q, want %q", i, d.ID, want)
+		}
+	}
+}
+
+func TestFrameFitsLongFieldsAndTinyTerminal(t *testing.T) {
+	query := strings.Repeat("q", 150)
+	d := testDelivery("POST", "/"+strings.Repeat("path", 40), query)
+	m := newTestApp(t, []delivery.Delivery{d})
+	m.search = query
+	for _, size := range [][2]int{{120, 30}, {50, 22}, {24, 8}, {2, 1}, {1, 4}} {
+		m.Update(tea.WindowSizeMsg{Width: size[0], Height: size[1]})
+		assertFrameFits(t, m.View(), size[0], size[1])
+	}
+	m.Update(editorDoneMsg{d: d, body: []byte("edited")})
+	for _, size := range [][2]int{{24, 8}, {30, 10}, {2, 1}} {
+		m.Update(tea.WindowSizeMsg{Width: size[0], Height: size[1]})
+		assertFrameFits(t, m.View(), size[0], size[1])
+	}
+}
+
+func TestStatusLineDisplaysSingleVersionPrefix(t *testing.T) {
+	m := newTestApp(t, nil)
+	m.cfg.Version = "v0.1.4"
+	if line := m.statusLine(); !strings.Contains(line, "v0.1.4") || strings.Contains(line, "vv0.1.4") {
+		t.Fatalf("status line has an incorrect version label: %q", line)
+	}
+}
+
 func TestSessionBytesTracksRunningCounter(t *testing.T) {
 	m := newTestApp(t, nil)
 	bodies := []string{`{"i":1}`, strings.Repeat("x", 512), `{"pad":"` + strings.Repeat("y", 100) + `"}`}
@@ -629,7 +830,7 @@ func TestEvictOldDropsCachesWithOldest(t *testing.T) {
 	// Warm every per-delivery cache for all three.
 	for _, it := range m.items {
 		m.haystack(it)
-		if _, ok := m.detail.prettyJSON(it); !ok {
+		if !m.detail.prettyJSON(it).valid {
 			t.Fatalf("body %q should parse as JSON", it.Body)
 		}
 		m.list.markUnread(it.ID)

@@ -67,11 +67,13 @@ func (m *Model) stackedListH() int {
 // listContentH is the number of rows visible inside the list panel.
 func (m *Model) listContentH() int {
 	h := m.bodyHeight()
-	if !m.splitPanes() {
+	if !m.splitPanes() && m.stackedDetailH() >= 4 {
 		h = m.stackedListH()
 	}
-	return h - 3 // borders + title row
+	return max(0, h-3) // borders + title row
 }
+
+func (m *Model) stackedDetailH() int { return m.bodyHeight() - m.stackedListH() - 1 }
 
 // View renders the whole frame.
 func (m *Model) View() string {
@@ -93,10 +95,32 @@ func (m *Model) View() string {
 	b.WriteString(m.inputLine())
 	b.WriteString("\n")
 	b.WriteString(m.statusLine())
-	if m.pendingOSC != "" {
-		b.WriteString(m.pendingOSC)
+	frame := strings.SplitN(b.String(), "\n", m.height+1)
+	frame = frame[:min(len(frame), m.height)]
+	for i, line := range frame {
+		if lipgloss.Width(line) > m.width {
+			frame[i] = m.st.TruncateEnd(line, m.width)
+		}
 	}
-	return b.String()
+	for len(frame) < m.height {
+		frame = append(frame, "")
+	}
+	result := strings.Join(frame, "\n")
+	if m.pendingOSC != "" {
+		result += m.pendingOSC
+	}
+	return result
+}
+
+// paneTitle gives the label priority and fits optional context on the right.
+func paneTitle(st style.Styles, title, note string, width int) string {
+	title = st.TruncateEnd(title, width)
+	remaining := width - lipgloss.Width(title)
+	if remaining < 2 || note == "" {
+		return title
+	}
+	note = st.TruncateEnd(note, remaining-1)
+	return title + strings.Repeat(" ", remaining-lipgloss.Width(note)) + note
 }
 
 // headerLine: "◆ hookline" left, listener state right. Hard-truncated to
@@ -159,7 +183,7 @@ func (m *Model) bodyView() string {
 	}
 
 	listH := m.stackedListH()
-	detailH := m.bodyHeight() - listH - 1
+	detailH := m.stackedDetailH()
 	if detailH < 4 {
 		// Too short to show two panes: the list gets the whole block.
 		return m.list.View(m.st, ls, m.width, m.bodyHeight(), m.focus == focusList)
@@ -177,6 +201,9 @@ func (m *Model) replayConfirmLines(p *pendingReplay) ([]string, bool) {
 	}
 	summary := fmt.Sprintf("Remote replay · %s %s · %s · %d bytes", kind,
 		strconv.QuoteToASCII(id), strconv.QuoteToASCII(p.delivery.Method), p.delivery.Size())
+	if p.delivery.Path == "*" {
+		summary += " · request target *"
+	}
 	url := strconv.QuoteToASCII(replay.RequestURL(p.target, p.delivery))
 	text := summary + "\n" + url + "\nY send · esc cancel"
 	lines := strings.Split(m.st.Wrap(text, m.width), "\n")
@@ -210,25 +237,23 @@ func (m *Model) replayFor(sel *delivery.Delivery) *replayInfo {
 // diffView replaces the detail pane while reviewing an edited payload.
 func (m *Model) diffView() string {
 	p := m.pending
+	if m.width < 3 {
+		return strings.Repeat("\n", m.bodyHeight()-1)
+	}
 	title := " diff review"
-	note := m.st.PanelNote.Render(m.st.TruncateEnd(p.next.Method+" "+p.next.URL(), 48))
 	inner := m.width - 2
-	titleLine := title + strings.Repeat(" ", max(0, inner-lipgloss.Width(title)-lipgloss.Width(note))) + note
-	content := renderDiff(m.st, p.orig.Body, p.next.Body, inner)
-	if p.next.Truncated {
-		warning := m.st.Note.Render("Body was truncated. Replay unavailable.")
-		content = m.st.TruncateEnd(warning, inner) + "\n" + content
-	}
-	lines := strings.Split(content, "\n")
+	note := m.st.PanelNote.Render(m.st.TruncateEnd(p.next.Method+" "+p.next.URL(), 48))
+	titleLine := paneTitle(m.st, title, note, inner)
+	lines, _ := p.review(m.st, inner)
 	viewH := m.bodyHeight() - 3
-	for len(lines) < viewH {
-		lines = append(lines, blankLine(inner))
+	p.scroll = min(p.scroll, max(0, len(lines)-viewH))
+	rows := make([]string, 1, 1+viewH)
+	rows[0] = titleLine
+	rows = append(rows, lines[p.scroll:min(len(lines), p.scroll+viewH)]...)
+	for len(rows) < 1+viewH {
+		rows = append(rows, blankLine(inner))
 	}
-	if len(lines) > viewH {
-		lines = lines[:viewH]
-	}
-	body := strings.Join(append([]string{titleLine}, lines...), "\n")
-	return m.st.PanelFocus.Render(body)
+	return m.st.PanelFocus.Render(strings.Join(rows, "\n"))
 }
 
 // inputLine shows the active prompt, or reserves its row silently.
@@ -249,7 +274,7 @@ func (m *Model) statusLine() string {
 	}
 	// The right side always shows where r would send: the target deserves
 	// to be visible, not remembered.
-	rightParts := []string{"v" + m.cfg.Version}
+	rightParts := []string{"v" + strings.TrimPrefix(m.cfg.Version, "v")}
 	if m.target != "" {
 		rightParts = append(rightParts, "→ "+strings.TrimPrefix(m.target, "http://"))
 	}
@@ -271,6 +296,15 @@ func (m *Model) statusLine() string {
 	if len(warnings) > 0 {
 		separator := " " + style.GlyphBullet + " "
 		right = m.st.ToastWarn.Render(strings.Join(warnings, separator)) + separator + right
+	}
+	if m.toast != nil {
+		// Temporary feedback gets space before persistent metadata.
+		left = m.st.TruncateEnd(left, m.width)
+		room := m.width - lipgloss.Width(left) - 1
+		if room < 1 {
+			return left
+		}
+		right = m.st.TruncateEnd(right, room)
 	}
 	if lipgloss.Width(right) >= m.width {
 		// Ultra-narrow terminals: shrink the right side before clamping.
@@ -298,7 +332,7 @@ func (m *Model) renderToast(t toast) string {
 	}
 	text := t.text
 	if t.subject != "" {
-		text = t.subject + " — " + text
+		text += " — " + t.subject
 	}
 	return s.Render(text)
 }
@@ -311,10 +345,15 @@ func (m *Model) hints() string {
 			m.st.StatusKey.Render("y") + m.st.Status.Render(" confirm ") +
 			m.st.StatusKey.Render("esc") + m.st.Status.Render(" cancel")
 	case modeDiff:
-		if m.pending != nil && m.pending.next.Truncated {
+		if m.pending == nil || m.pending.next.Truncated || m.width < 3 || m.bodyHeight() <= 3 {
+			return m.st.StatusKey.Render("esc") + m.st.Status.Render(" discard")
+		}
+		if _, reviewable := m.pending.review(m.st, m.width-2); !reviewable {
 			return m.st.StatusKey.Render("esc") + m.st.Status.Render(" discard")
 		}
 		return m.st.StatusKey.Render("s") + m.st.Status.Render(" send edited ") +
+			m.st.StatusKey.Render("j/k") + m.st.Status.Render(" scroll ") +
+			m.st.StatusKey.Render("t") + m.st.Status.Render(" target ") +
 			m.st.StatusKey.Render("esc") + m.st.Status.Render(" discard")
 	case modeSearch:
 		return m.st.Status.Render("type to filter ") +

@@ -153,9 +153,7 @@ func (l *listModel) View(st style.Styles, s listState, w, h int, focused bool) s
 	}
 
 	inner := w - 2 // rounded border sides
-	title := " deliveries"
-	note := listNote(s)
-	titleLine := title + strings.Repeat(" ", max(0, inner-lipgloss.Width(title)-lipgloss.Width(note))) + note
+	titleLine := paneTitle(st, " deliveries", listNote(s), inner)
 
 	contentH := h - 3 // borders + title row
 	var rows []string

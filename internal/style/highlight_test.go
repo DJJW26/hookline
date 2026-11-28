@@ -93,6 +93,15 @@ func TestFormKeepsPairs(t *testing.T) {
 	}
 }
 
+func TestFormEscapesDecodedFields(t *testing.T) {
+	s := New(mustLookup(t, "mono"))
+	out := s.Form([][2]string{{"a\x1bé", "\a\r\n\t\u009b\x9b東京"}, {"東京", "�"}}, 0)
+	want := "a\\x1bé  \\x07\\x0d\\x0a\\x09\\x9b\\x9b東京\n東京    �\n"
+	if out != want {
+		t.Errorf("Form() = %q, want %q", out, want)
+	}
+}
+
 func TestTruncateEndANSIAware(t *testing.T) {
 	forceTrueColor(t)
 	s := New(mustLookup(t, "dark"))

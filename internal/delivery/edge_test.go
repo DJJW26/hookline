@@ -1,6 +1,9 @@
 package delivery
 
-import "testing"
+import (
+	"strings"
+	"testing"
+)
 
 // Edge-case probes for body classification — the sniffing that decides how
 // a delivery renders and whether cURL export inlines the body.
@@ -41,6 +44,24 @@ func TestKindInvalidUTF8IsBinary(t *testing.T) {
 	d := Delivery{Body: []byte{'o', 'k', 0xC3, 0x28}}
 	if got := d.Kind(); got != KindBinary {
 		t.Errorf("Kind() = %q, want binary", got)
+	}
+}
+
+func TestKindHandlesRuneAcrossSniffBoundary(t *testing.T) {
+	prefix := strings.Repeat("x", 511)
+	for _, tc := range []struct {
+		tail string
+		want Kind
+	}{
+		{"é", KindText},
+		{"✨", KindText},
+		{"\xf0\x9f", KindBinary},
+		{"\xc3x", KindBinary},
+	} {
+		d := Delivery{Body: []byte(prefix + tc.tail)}
+		if got := d.Kind(); got != tc.want {
+			t.Errorf("Kind() with tail %q = %q, want %q", tc.tail, got, tc.want)
+		}
 	}
 }
 

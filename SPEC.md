@@ -1,13 +1,14 @@
 # Hookline — Webhook Inspector TUI — Implementation Spec
 
-**Status:** v1, implemented (working MVP in this repository); hardened in
-v0.1.1 — see `docs/FINDINGS.md`
+**Status:** Historical MVP specification. Use the [README](README.md) and
+[architecture guide](docs/ARCHITECTURE.md) for current behavior, and the
+[workplan](docs/WORKPLAN.md) for active priorities.
 **Name:** **Hookline** (folder/binary `hookline`; Go module `github.com/DJJW26/hookline`)
 **Stack:** Go + Charm (Bubble Tea, Lip Gloss, Bubbles, Huh)
 
-> This document is self-contained. An implementing agent needs nothing beyond
-> this file. Build to the MVP in §4, following the architecture rules in §6
-> and the engineering bar in §9.
+> The original requirements and acceptance criteria are retained below as a
+> design record. See the [build report](docs/REPORT.md) and
+> [QA findings](docs/FINDINGS.md) for implementation and verification.
 
 ---
 
@@ -19,8 +20,7 @@ and editing inbound webhooks** (Stripe, GitHub, Shopify, Slack, etc.).
 One static binary. Run it → it starts an HTTP listener and a TUI showing every
 inbound request live. Select a delivery to view syntax-highlighted JSON,
 headers, and timing. Replay it to your dev server, edit the payload and resend,
-or export it as a cURL command. Nothing leaves the machine unless the user
-presses replay.
+or export it as a cURL command. Captures are stored locally.
 
 **Elevator pitch for the README:**
 > webhook.site and RequestBin, but in your terminal, offline, with no signup —
@@ -30,9 +30,8 @@ presses replay.
 
 - Webhook debugging is a universal backend pain: providers retry, payloads are
   opaque, and "what exactly did they send me?" is hard to answer.
-- Existing tools are web UIs (webhook.site, RequestBin) or SaaS CLIs
-  (Hookdeck). As of Oct 2026 there is **no polished, local, open-source TUI**
-  in this niche.
+- Browser-based inspectors and hosted CLIs are alternatives. Hookline
+  focuses on local, keyboard-driven inspection and edited replay.
 - Differentiators to protect in every design decision:
   local-only privacy · zero signup/account · keyboard-fast · works over SSH ·
   single static binary, CGO-free.

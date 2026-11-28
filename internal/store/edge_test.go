@@ -1,14 +1,125 @@
 package store
 
 import (
+	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/DJJW26/hookline/internal/delivery"
 )
+
+func TestAppendAfterUnterminatedHistory(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		tail string
+		want []string
+	}{
+		{"torn record", `{"id":"torn`, []string{"old", "new"}},
+		{"complete record", `{"id":"complete"}`, []string{"old", "complete", "new"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			contents := "{\"id\":\"old\"}\n" + tc.tail
+			if err := os.WriteFile(filepath.Join(dir, fileName), []byte(contents), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			s := mustOpen(t, dir)
+			defer s.Close()
+			if err := s.Append(delivery.Delivery{ID: "new"}); err != nil {
+				t.Fatal(err)
+			}
+			got, err := s.LoadLast(10)
+			if err != nil || !slices.Equal(ids(got), tc.want) {
+				t.Fatalf("history = %v, error = %v, want %v", ids(got), err, tc.want)
+			}
+		})
+	}
+}
+
+func TestRotateWithinOneSecondRetainsNewestBackups(t *testing.T) {
+	s := mustOpen(t, t.TempDir())
+	defer s.Close()
+	now := time.Date(2026, time.November, 27, 16, 0, 0, 0, time.UTC)
+	if err := os.WriteFile(filepath.Join(filepath.Dir(s.path), "hookline-20261127-160000_00000000000000000100"), nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	var backups []string
+	for i := range 4 {
+		if err := s.Append(mkDelivery(i)); err != nil {
+			t.Fatal(err)
+		}
+		backup, err := s.rotate(2, now)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if i == 0 && filepath.Base(backup) != "hookline-20261127-160000.jsonl" {
+			t.Fatalf("unexpected name for first backup: %s", backup)
+		}
+		if len(backups) > 0 && backup <= backups[len(backups)-1] {
+			t.Fatalf("backup %s does not follow %s", backup, backups[len(backups)-1])
+		}
+		backups = append(backups, backup)
+		for number, path := range backups {
+			contents, err := os.ReadFile(path)
+			if number <= i-2 {
+				if !errors.Is(err, os.ErrNotExist) {
+					t.Fatalf("old backup %s was not pruned: %v", path, err)
+				}
+				continue
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			var d delivery.Delivery
+			if err := json.Unmarshal(contents, &d); err != nil || d.ID != mkDelivery(number).ID {
+				t.Fatalf("backup %s = %q, error = %v, want %s", path, contents, err, mkDelivery(number).ID)
+			}
+		}
+	}
+}
+
+func TestRotatePrunesOnlyGeneratedBackups(t *testing.T) {
+	dir := t.TempDir()
+	s := mustOpen(t, dir)
+	defer s.Close()
+	now := time.Date(2026, time.November, 28, 16, 0, 0, 0, time.UTC)
+	manual := []string{
+		"hookline-000-manual-backup.jsonl",
+		"hookline-20261327-160000.jsonl",
+		"hookline-20261127-160000_00000000000000000000.jsonl",
+	}
+	for _, name := range manual {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte("manual backup"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	first, err := s.rotate(1, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	second, err := s.rotate(1, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(first); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("old generated backup was not pruned: %v", err)
+	}
+	if _, err := os.Stat(second); err != nil {
+		t.Fatalf("new generated backup was not retained: %v", err)
+	}
+	for _, name := range manual {
+		content, err := os.ReadFile(filepath.Join(dir, name))
+		if err != nil || string(content) != "manual backup" {
+			t.Fatalf("manual backup %s changed: %q, %v", name, content, err)
+		}
+	}
+}
 
 // Edge-case probes: corrupt interior lines, append-after-clear, LoadLast
 // bounds, and concurrent Append racing Clear.

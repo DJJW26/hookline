@@ -6,6 +6,7 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"fmt"
+	"maps"
 	"strconv"
 	"strings"
 	"testing"
@@ -252,7 +253,7 @@ func TestUnknownProviderErrorListsSupported(t *testing.T) {
 }
 
 func TestSupportedProviders(t *testing.T) {
-	want := map[string]bool{"stripe": true, "github": true, "shopify": true}
+	want := map[string]bool{"cashfree": true, "github": true, "razorpay": true, "shopify": true, "stripe": true}
 	got := Supported()
 	if len(got) != len(want) {
 		t.Fatalf("Supported() = %v, want exactly %v", got, want)
@@ -261,6 +262,32 @@ func TestSupportedProviders(t *testing.T) {
 		if !want[p] {
 			t.Errorf("Supported() has unexpected provider %q", p)
 		}
+	}
+}
+
+func TestIndianPaymentSigningVectors(t *testing.T) {
+	// Computed independently with Python's hmac.digest using the providers'
+	// documented formats. The decimal value and newline are part of the body.
+	body := []byte("{\"edited\":true,\"amount\":120.00}\n")
+	when := time.UnixMilli(1617695238078)
+	for _, tc := range []struct {
+		provider string
+		want     map[string]string
+	}{
+		{"razorpay", map[string]string{
+			"X-Razorpay-Signature": "1a4909c29059f5f49a0e6e0db1806cafa21de500d557c3e21d29095c8dcc024c",
+		}},
+		{"cashfree", map[string]string{
+			"X-Webhook-Timestamp": "1617695238078",
+			"X-Webhook-Signature": "oervSCOuBOrHOIfiyZ+bPejeQ4L+j1tcgoXfZc6fBf4=",
+		}},
+	} {
+		t.Run(tc.provider, func(t *testing.T) {
+			got, err := Compute(Params{Provider: tc.provider, Secret: tc.provider + "-test-secret", Time: when}, body)
+			if err != nil || !maps.Equal(got, tc.want) {
+				t.Fatalf("Compute() = %v, %v, want %v", got, err, tc.want)
+			}
+		})
 	}
 }
 

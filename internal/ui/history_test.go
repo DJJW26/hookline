@@ -25,7 +25,7 @@ func TestHistoryWriteFailureKeepsLiveDelivery(t *testing.T) {
 	if m.toast == nil || !strings.Contains(m.toast.subject, "save failed") || !strings.Contains(m.toast.text, "disk full") {
 		t.Fatal("save failure should explain why the capture was not saved")
 	}
-	m.Update(toastExpiredMsg{})
+	m.Update(toastExpiredMsg{toast: m.toast})
 	view := m.View()
 	for _, want := range []string{"!", "2 dropped", "save errors 1"} {
 		if !strings.Contains(view, want) {

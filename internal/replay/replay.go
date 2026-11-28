@@ -9,6 +9,9 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/netip"
+	"net/url"
+	"strconv"
 	"strings"
 	"time"
 
@@ -56,6 +59,8 @@ var hopHeaders = []string{
 	"Host",
 	"Content-Length",
 	"Connection",
+	"Keep-Alive",
+	"Trailer",
 	"Transfer-Encoding",
 	"Te",
 	"Upgrade",
@@ -71,16 +76,52 @@ var client = &http.Client{
 	CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 }
 
-// RequestURL returns the URL used to replay d to the supplied base target.
+// ValidateTarget accepts an unset target or an HTTP(S) base URL to which
+// the captured path and query can be appended.
+func ValidateTarget(target string) error {
+	if target == "" {
+		return nil
+	}
+	if strings.ContainsAny(target, "?#") {
+		return errors.New("replay target must be a base URL without a query or fragment")
+	}
+	u, err := url.Parse(target)
+	if err != nil || u.Hostname() == "" || (u.Scheme != "http" && u.Scheme != "https") {
+		return errors.New("replay target must be an HTTP or HTTPS base URL with a host")
+	}
+	if strings.HasPrefix(u.Host, "[") || strings.Contains(u.Hostname(), ":") {
+		ip, err := netip.ParseAddr(u.Hostname())
+		if err != nil || !ip.Is6() || !strings.HasPrefix(u.Host, "[") {
+			return errors.New("replay target must use brackets around a valid IPv6 address")
+		}
+	}
+	if port := u.Port(); port != "" {
+		if _, err := strconv.ParseUint(port, 10, 16); err != nil {
+			return errors.New("replay target must have a valid port")
+		}
+	}
+	return nil
+}
+
+func validateRequestTarget(target string) error {
+	if target == "" {
+		return errors.New("replay target is required")
+	}
+	return ValidateTarget(target)
+}
+
+// RequestURL returns the URL used to replay d to a validated base target.
 func RequestURL(target string, d delivery.Delivery) string {
+	if d.Method == http.MethodOptions && d.Path == "*" {
+		return target
+	}
 	return strings.TrimSuffix(target, "/") + d.URL()
 }
 
 // Do re-sends d to target (e.g. http://localhost:3000) using d's method,
 // path, query, headers and body, honoring ctx cancellation. Headers that are
-// hop-by-hop or transport-owned (Host, Content-Length, Connection,
-// Transfer-Encoding, Te, Upgrade, Proxy-*, Accept-Encoding) are not
-// forwarded. With WithSigning the provider's signature headers are
+// hop-by-hop, named in Connection, or transport-owned are not forwarded.
+// With WithSigning the provider's signature headers are
 // recomputed over d's body and SET after the captured headers, so the
 // original signature never survives. Transport-level failures and signing
 // failures are returned as errors — a signing failure never falls back to
@@ -90,6 +131,9 @@ func RequestURL(target string, d delivery.Delivery) string {
 func Do(ctx context.Context, target string, d delivery.Delivery, opts ...Option) (Result, error) {
 	if d.Truncated {
 		return Result{}, ErrTruncatedBody
+	}
+	if err := validateRequestTarget(target); err != nil {
+		return Result{}, err
 	}
 	var cfg config
 	for _, opt := range opts {
@@ -101,8 +145,13 @@ func Do(ctx context.Context, target string, d delivery.Delivery, opts ...Option)
 	if err != nil {
 		return Result{}, fmt.Errorf("replay: build %s %s: %w", d.Method, full, err)
 	}
+	if d.Method == http.MethodOptions && d.Path == "*" {
+		req.URL.Path = "*"
+		req.URL.RawPath = ""
+	}
+	connection := connectionHeaders(d.Headers)
 	for name, values := range d.Headers {
-		if stripHeader(name) {
+		if stripHeader(name, connection) {
 			continue
 		}
 		for _, v := range values {
@@ -123,18 +172,36 @@ func Do(ctx context.Context, target string, d delivery.Delivery, opts ...Option)
 		return Result{}, fmt.Errorf("replay: send %s %s: %w", d.Method, full, err)
 	}
 	defer resp.Body.Close()
-	body, _ := io.ReadAll(io.LimitReader(resp.Body, MaxResultBody))
+	body, err := io.ReadAll(io.LimitReader(resp.Body, MaxResultBody))
+	if err != nil {
+		return Result{}, fmt.Errorf("replay: read response body (HTTP %d): %w", resp.StatusCode, err)
+	}
 	return Result{StatusCode: resp.StatusCode, Duration: time.Since(start), Body: body}, nil
 }
 
-// stripHeader reports whether name belongs to the hop-by-hop or routing set
-// that replay must not forward. Matching is case-insensitive.
-func stripHeader(name string) bool {
+// connectionHeaders gathers connection-specific field names from captures
+// and old history records regardless of how the header map is cased.
+func connectionHeaders(headers map[string][]string) map[string]bool {
+	fields := make(map[string]bool)
+	for name, values := range headers {
+		if !strings.EqualFold(name, "Connection") {
+			continue
+		}
+		for _, value := range values {
+			for field := range strings.SplitSeq(value, ",") {
+				fields[strings.ToLower(strings.TrimSpace(field))] = true
+			}
+		}
+	}
+	return fields
+}
+
+func stripHeader(name string, connection map[string]bool) bool {
 	for _, h := range hopHeaders {
 		if strings.EqualFold(name, h) {
 			return true
 		}
 	}
 	lower := strings.ToLower(name)
-	return strings.HasPrefix(lower, "proxy-")
+	return connection[lower] || strings.HasPrefix(lower, "proxy-")
 }

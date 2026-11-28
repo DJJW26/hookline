@@ -44,6 +44,10 @@ func TestDoSigningOverridesCapturedSignature(t *testing.T) {
 	whsec := "whsec_stripe-replay-test"
 	githubSecret := "gh-secret-42"
 	shopifySecret := "shpss-42"
+	razorpaySecret := "razorpay-test-secret"
+	cashfreeSecret := "cashfree-test-secret"
+	cashfreeTime := sigTS.Add(78 * time.Millisecond)
+	cashfreeTimestamp := "1761400000078"
 
 	tests := []struct {
 		name       string
@@ -51,6 +55,7 @@ func TestDoSigningOverridesCapturedSignature(t *testing.T) {
 		sigHeader  string // header the provider checks
 		staleValue string // what the original capture carried
 		want       string // exact value the target must receive
+		timestamp  string // expected replacement x-webhook-timestamp, when used
 	}{
 		{
 			name:       "stripe bare secret",
@@ -80,13 +85,29 @@ func TestDoSigningOverridesCapturedSignature(t *testing.T) {
 			staleValue: "c3RhbGUtYmFzZTY0",
 			want:       base64.StdEncoding.EncodeToString(refHMAC([]byte(shopifySecret), body)),
 		},
+		{
+			name:       "razorpay",
+			opt:        WithSigning(sign.Params{Provider: "razorpay", Secret: razorpaySecret, Time: sigTS}),
+			sigHeader:  "X-Razorpay-Signature",
+			staleValue: "deadbeef",
+			want:       hex.EncodeToString(refHMAC([]byte(razorpaySecret), body)),
+		},
+		{
+			name:       "cashfree",
+			opt:        WithSigning(sign.Params{Provider: "cashfree", Secret: cashfreeSecret, Time: cashfreeTime}),
+			sigHeader:  "X-Webhook-Signature",
+			staleValue: "c3RhbGU=",
+			want:       base64.StdEncoding.EncodeToString(refHMAC([]byte(cashfreeSecret), []byte(cashfreeTimestamp+string(body)))),
+			timestamp:  cashfreeTimestamp,
+		},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			var got []string
+			var got, gotTimestamps []string
 			var gotBody []byte
 			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				got = r.Header.Values(tc.sigHeader)
+				gotTimestamps = r.Header.Values("X-Webhook-Timestamp")
 				gotBody, _ = io.ReadAll(r.Body)
 				w.WriteHeader(200)
 			}))
@@ -101,6 +122,9 @@ func TestDoSigningOverridesCapturedSignature(t *testing.T) {
 					tc.sigHeader:   {tc.staleValue}, // stale signature from the capture
 				},
 				Body: body,
+			}
+			if tc.timestamp != "" {
+				d.Headers["x-webhook-timestamp"] = []string{"1", "2"}
 			}
 			res, err := Do(context.Background(), srv.URL, d, tc.opt)
 			if err != nil {
@@ -118,6 +142,9 @@ func TestDoSigningOverridesCapturedSignature(t *testing.T) {
 			}
 			if got[0] != tc.want {
 				t.Errorf("%s = %q, want %q", tc.sigHeader, got[0], tc.want)
+			}
+			if tc.timestamp != "" && (len(gotTimestamps) != 1 || gotTimestamps[0] != tc.timestamp) {
+				t.Errorf("X-Webhook-Timestamp = %q, want one value %q", gotTimestamps, tc.timestamp)
 			}
 			if string(gotBody) != string(body) {
 				t.Errorf("replayed body = %q, want %q", gotBody, body)

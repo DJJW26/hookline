@@ -7,6 +7,7 @@ import (
 	"sort"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/charmbracelet/lipgloss"
 
@@ -27,19 +28,16 @@ type detailModel struct {
 	scroll int
 	// cache avoids re-tokenising rendered content on every frame; keyed by
 	// delivery ID + tab + width, exactly the inputs that change the output.
-	cacheKey string
-	cache    string
-	// prettyCache stores the indented form of JSON bodies once (the
-	// indent itself is width-independent); bounded by evicting all entries
-	// when it grows past prettyCacheMax.
-	prettyCache map[string]string
+	cacheKey    string
+	cache       string
+	prettyCache map[string]jsonPreview
 }
 
 // prettyCacheMax bounds the pretty-JSON cache.
 const prettyCacheMax = 32
 
 func newDetailModel() detailModel {
-	return detailModel{prettyCache: map[string]string{}}
+	return detailModel{prettyCache: map[string]jsonPreview{}}
 }
 
 // setTab clamps and resets scroll.
@@ -86,9 +84,7 @@ func (d *detailModel) View(st style.Styles, sel *delivery.Delivery, replayed *re
 		title = " detail"
 		body = st.Empty.Render("select a delivery ↑↓")
 	} else {
-		title = " " + detailTabs[d.tab]
-		note := detailNote(st, sel)
-		title += strings.Repeat(" ", max(0, inner-lipgloss.Width(title)-lipgloss.Width(note))) + note
+		title = paneTitle(st, " "+detailTabs[d.tab], detailNote(st, sel), inner)
 		body = d.renderBody(st, sel, replayed, inner)
 	}
 	content := lipgloss.JoinVertical(lipgloss.Left, title, body)
@@ -111,6 +107,11 @@ func (d *detailModel) View(st style.Styles, sel *delivery.Delivery, replayed *re
 	}
 	if len(lines) > viewH {
 		lines = lines[:viewH]
+	}
+	for i, line := range lines {
+		if lipgloss.Width(line) > inner {
+			lines[i] = st.TruncateEnd(line, inner)
+		}
 	}
 	return panel.Render(strings.Join(lines, "\n"))
 }
@@ -147,10 +148,7 @@ func (d *detailModel) renderBody(st style.Styles, sel *delivery.Delivery, replay
 	return content
 }
 
-// renderBodyTab renders the body tab. Large JSON bodies are indented once
-// (cached), then only their head is colourised and wrapped — the render
-// loop never tokenises megabytes, and cutting the pretty text mid-line is
-// harmless because the tokeniser scans to whatever it is given.
+// renderBodyTab renders the body tab with a bounded JSON preview.
 func (d *detailModel) renderBodyTab(st style.Styles, sel *delivery.Delivery, width int) string {
 	var b strings.Builder
 	if sel.Truncated {
@@ -160,16 +158,16 @@ func (d *detailModel) renderBodyTab(st style.Styles, sel *delivery.Delivery, wid
 	case delivery.KindEmpty:
 		b.WriteString(st.Empty.Render("(empty body)"))
 	case delivery.KindJSON:
-		if pretty, ok := d.prettyJSON(sel); ok {
-			if len(pretty) > maxRenderBytes {
-				b.WriteString(st.JSONPretty(pretty[:maxRenderBytes], width))
-				b.WriteString("\n" + st.Note.Render(fmt.Sprintf(
-					"… showing first %dK of %s — y copies the full body", maxRenderBytes>>10, humanSize(len(sel.Body)))))
-			} else {
-				b.WriteString(st.JSONPretty(pretty, width))
-			}
+		preview := d.prettyJSON(sel)
+		if preview.valid {
+			b.WriteString(st.JSONPretty(preview.text, width))
 		} else {
-			b.WriteString(st.Plain(sel.Body, width))
+			b.WriteString(st.Plain([]byte(preview.text), width))
+		}
+		if len(sel.Body) > maxRenderBytes {
+			b.WriteString("\n" + st.Note.Render("… showing the start — y copies the full body"))
+		} else if preview.valid && preview.compact {
+			b.WriteString("\n" + st.Note.Render("indentation exceeds the preview limit"))
 		}
 	case delivery.KindForm:
 		b.WriteString(st.Form(formPairs(sel.Body), width))
@@ -181,22 +179,78 @@ func (d *detailModel) renderBodyTab(st style.Styles, sel *delivery.Delivery, wid
 	return b.String()
 }
 
-// prettyJSON returns the indented form of a JSON body, computed once per
-// delivery. ok=false means the body does not parse.
-func (d *detailModel) prettyJSON(sel *delivery.Delivery) (string, bool) {
+type jsonPreview struct {
+	text    string
+	valid   bool
+	compact bool
+}
+
+func (d *detailModel) prettyJSON(sel *delivery.Delivery) jsonPreview {
 	if p, ok := d.prettyCache[sel.ID]; ok {
-		return p, true
-	}
-	var buf bytes.Buffer
-	if err := json.Indent(&buf, sel.Body, "", "  "); err != nil {
-		return "", false
+		return p
 	}
 	if len(d.prettyCache) >= prettyCacheMax {
-		d.prettyCache = map[string]string{}
+		d.prettyCache = map[string]jsonPreview{}
 	}
-	p := buf.String()
+	p := previewJSON(sel.Body)
 	d.prettyCache[sel.ID] = p
-	return p, true
+	return p
+}
+
+func previewJSON(src []byte) jsonPreview {
+	if len(src) > maxRenderBytes {
+		end := maxRenderBytes
+		for end > maxRenderBytes-utf8.UTFMax+1 && !utf8.RuneStart(src[end]) {
+			end--
+		}
+		return jsonPreview{text: string(src[:end]), valid: json.Valid(src), compact: true}
+	}
+	if !indentFits(src) {
+		return jsonPreview{text: string(src), valid: json.Valid(src), compact: true}
+	}
+	var buf bytes.Buffer
+	if err := json.Indent(&buf, src, "", "  "); err != nil {
+		return jsonPreview{text: string(src)}
+	}
+	return jsonPreview{text: buf.String(), valid: true}
+}
+
+// indentFits bounds the formatted size before json.Indent allocates it.
+// The estimate counts original whitespace and treats empty containers as
+// nonempty so it can conservatively choose the compact preview.
+func indentFits(src []byte) bool {
+	size, depth := len(src), 0
+	inString, escaped := false, false
+	for _, b := range src {
+		if inString {
+			if escaped {
+				escaped = false
+			} else if b == '\\' {
+				escaped = true
+			} else if b == '"' {
+				inString = false
+			}
+			continue
+		}
+		switch b {
+		case '"':
+			inString = true
+		case '[', '{':
+			depth++
+			size += 1 + 2*depth
+		case ']', '}':
+			depth = max(0, depth-1)
+			size += 1 + 2*depth
+		case ',':
+			size += 1 + 2*depth
+		case ':':
+			size++
+		}
+		if size > maxRenderBytes {
+			return false
+		}
+	}
+	return true
 }
 
 func renderHeadersTab(st style.Styles, sel *delivery.Delivery, width int) string {
@@ -230,13 +284,13 @@ func renderResponseTab(st style.Styles, sel *delivery.Delivery, replayed *replay
 		return auto + "\n" + st.Empty.Render("press r to replay — the target's answer lands here")
 	}
 
-	head := replayed.res.Body
-	if len(head) > maxRenderBytes {
-		head = head[:maxRenderBytes]
+	head := previewJSON(replayed.res.Body)
+	var bodyText string
+	if head.valid {
+		bodyText = st.JSONPretty(head.text, width)
+	} else {
+		bodyText = st.Plain([]byte(head.text), width)
 	}
-	// st.JSON highlights JSON bodies and falls back to escaped plain text
-	// for anything else — exactly the behavior a response body needs.
-	bodyText := st.JSON(head, width)
 	code := st.StatusStyle(replayed.res.StatusCode).Render(fmt.Sprintf("%d", replayed.res.StatusCode))
 	summary := "replay → " + code +
 		st.PanelNote.Render(fmt.Sprintf("  %s in %s", strings.TrimPrefix(replayed.target, "http://"), replayed.res.Duration.Round(time.Millisecond)))

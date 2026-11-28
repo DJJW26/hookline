@@ -1,8 +1,9 @@
 package replay
 
 import (
+	"fmt"
+	"net/http"
 	"sort"
-	"strconv"
 	"strings"
 
 	"github.com/DJJW26/hookline/internal/delivery"
@@ -10,32 +11,56 @@ import (
 
 // ToCurl renders d as a one-line cURL command targeting baseURL+path+query,
 // ready to paste into a POSIX shell. Request arguments are single-quoted
-// with embedded quotes escaped. Binary bodies
-// are not inlined; the command carries a trailing comment instructing the
-// user to save the body and pass it via --data-binary @file. For a truncated
-// capture, ToCurl returns only a comment explaining why export is unavailable.
+// with embedded quotes escaped. When the request cannot be represented by
+// this export, ToCurl returns only a non-executable explanation.
 func ToCurl(baseURL string, d delivery.Delivery) string {
 	if d.Truncated {
 		return "# cURL export unavailable: captured body was truncated. Capture the full request and try again."
 	}
+	if err := validateRequestTarget(baseURL); err != nil {
+		return "# cURL export unavailable: " + err.Error()
+	}
+	if d.IsBinaryBody() {
+		return fmt.Sprintf("# cURL export unavailable: binary body (%d bytes). Use replay to send the complete payload.", len(d.Body))
+	}
+	if d.Method == http.MethodHead && len(d.Body) > 0 {
+		return "# cURL export unavailable: HEAD request has a body. Use replay to send the complete payload."
+	}
 	var sb strings.Builder
-	sb.WriteString("curl --globoff -X ")
-	sb.WriteString(shellQuote(d.Method))
+	sb.WriteString("curl --globoff --path-as-is")
+	if d.Method == http.MethodHead {
+		sb.WriteString(" --head")
+	} else {
+		sb.WriteString(" -X ")
+		sb.WriteString(shellQuote(d.Method))
+	}
+	if d.Method == http.MethodOptions && d.Path == "*" {
+		sb.WriteString(" --request-target '*'")
+	}
 	sb.WriteString(" --url ")
 	sb.WriteString(shellQuote(RequestURL(baseURL, d)))
+	connection := connectionHeaders(d.Headers)
+	hasContentType := false
 	for _, name := range sortedHeaderNames(d.Headers) {
+		if stripHeader(name, connection) {
+			continue
+		}
 		for _, v := range d.Headers[name] {
+			hasContentType = hasContentType || strings.EqualFold(name, "Content-Type")
 			sb.WriteString(" -H ")
-			sb.WriteString(shellQuote(name + ": " + v))
+			header := name + ": " + v
+			if v == "" {
+				// cURL uses a trailing semicolon to send an empty header value.
+				header = name + ";"
+			}
+			sb.WriteString(shellQuote(header))
 		}
 	}
-	if d.Kind() == delivery.KindBinary {
-		sb.WriteString("  # binary body (")
-		sb.WriteString(strconv.Itoa(len(d.Body)))
-		sb.WriteString(" bytes): save and pass --data-binary @file")
-		return sb.String()
-	}
 	if len(d.Body) > 0 {
+		// cURL's data flags would otherwise invent a form content type.
+		if !hasContentType {
+			sb.WriteString(" -H 'Content-Type:'")
+		}
 		if d.Body[0] == '@' {
 			sb.WriteString(" --data-raw ")
 		} else {

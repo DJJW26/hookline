@@ -5,6 +5,10 @@
 **Status:** Builds clean, 56 tests green, end-to-end validated against a
 real running binary.
 
+This is the v0.1.0 build record. See the [README](../README.md) for current
+features, the [workplan](WORKPLAN.md) for release status and priorities, and
+the [QA findings](FINDINGS.md) for later validation.
+
 ## What was built
 
 A complete working MVP of the webhook inspector TUI described in
@@ -182,7 +186,7 @@ loosened accordingly).
 - **M4 release tooling** (goreleaser, CI, VHS GIF) intentionally deferred
   — see next steps.
 
-## Next steps (in order)
+## Next steps proposed in the MVP report
 
 1. GitHub Actions: lint + test matrix (windows/ubuntu/macos) with
    `-race`, goreleaser on tags.

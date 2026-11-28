@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"fmt"
 	"strings"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/charmbracelet/lipgloss"
 	"github.com/muesli/reflow/truncate"
@@ -62,22 +64,52 @@ func (s Styles) Plain(src []byte, width int) string {
 
 // Form renders a urlencoded body as aligned key/value lines.
 func (s Styles) Form(pairs [][2]string, width int) string {
-	max := 0
-	for _, p := range pairs {
-		if n := len(p[0]); n > max {
-			max = n
-		}
+	type formKey struct {
+		text  string
+		width int
 	}
-	if max > 24 {
-		max = 24
+	keys := make([]formKey, len(pairs))
+	keyWidth := 0
+	for i, p := range pairs {
+		key := EscapeInline(p[0])
+		keys[i] = formKey{key, lipgloss.Width(key)}
+		keyWidth = max(keyWidth, keys[i].width)
 	}
+	keyWidth = min(keyWidth, 24)
+	keyStyle, valStyle := s.jsonStyle(jsonKey), s.jsonStyle(jsonStr)
 	var b strings.Builder
-	for _, p := range pairs {
-		key := s.jsonStyle(jsonKey).Render(fmt.Sprintf("%-*s", max, p[0]))
-		val := s.jsonStyle(jsonStr).Render(p[1])
+	for i, p := range pairs {
+		field := keys[i]
+		key := keyStyle.Render(field.text + strings.Repeat(" ", max(0, keyWidth-field.width)))
+		val := valStyle.Render(EscapeInline(p[1]))
 		b.WriteString(key + "  " + val + "\n")
 	}
 	return wrap(b.String(), width)
+}
+
+// EscapeInline keeps text printable on one terminal line.
+// Decode valid UTF-8 before checking C1 controls so ordinary multibyte
+// characters survive, and escape malformed bytes individually.
+func EscapeInline(src string) string {
+	var b strings.Builder
+	start := 0
+	for i := 0; i < len(src); {
+		r, size := utf8.DecodeRuneInString(src[i:])
+		if unicode.IsControl(r) || r == utf8.RuneError && size == 1 {
+			b.WriteString(src[start:i])
+			if r == utf8.RuneError {
+				r = rune(src[i])
+			}
+			fmt.Fprintf(&b, "\\x%02x", r)
+			start = i + size
+		}
+		i += size
+	}
+	if start == 0 {
+		return src
+	}
+	b.WriteString(src[start:])
+	return b.String()
 }
 
 // HexDump renders the first bytes of a binary body in a classic

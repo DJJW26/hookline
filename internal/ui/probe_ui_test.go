@@ -457,12 +457,13 @@ func TestProbeCtrlUIsClearsLiveSearch(t *testing.T) {
 
 // --- 4. toast behavior ------------------------------------------------------
 
-func TestProbeToastEarlyClear(t *testing.T) {
+func TestOlderToastExpiryKeepsNewerError(t *testing.T) {
 	m := newTestApp(t, []delivery.Delivery{testDelivery("POST", "/p", `{}`)})
 	sendKey(t, m, "r") // toast A: "no replay target" + tick A
 	if m.toast == nil || !strings.Contains(m.toast.text, "replay target") {
 		t.Fatalf("toast A missing: %+v", m.toast)
 	}
+	older := m.toast
 	// toast B replaces A while A's tick is still pending.
 	model, _ := m.Update(replayResultMsg{
 		d:   *m.selection(),
@@ -472,11 +473,14 @@ func TestProbeToastEarlyClear(t *testing.T) {
 	if m.toast == nil || !strings.Contains(m.toast.text, "boom") {
 		t.Fatalf("toast B missing: %+v", m.toast)
 	}
-	// BUG(documented F7): tick A fires toastExpiredMsg and clears toast B
-	// early; ticks are not identified per-toast.
-	m.Update(toastExpiredMsg{})
+	newer := m.toast
+	m.Update(toastExpiredMsg{toast: older})
+	if m.toast != newer {
+		t.Fatal("the earlier timer should leave the newer error visible")
+	}
+	m.Update(toastExpiredMsg{toast: newer})
 	if m.toast != nil {
-		t.Errorf("expected documented early-clear of toast B, still present: %+v", m.toast)
+		t.Fatal("the current toast should clear when its own timer expires")
 	}
 }
 

@@ -9,6 +9,7 @@ import (
 	"net"
 	"net/http"
 	"strconv"
+	"sync"
 	"time"
 
 	"github.com/DJJW26/hookline/internal/delivery"
@@ -35,19 +36,46 @@ type Config struct {
 // Listener is a running capture server. Stop it with Stop.
 type Listener struct {
 	srv        *http.Server
+	ln         net.Listener
 	host       string
 	port       int
 	onDelivery func(delivery.Delivery)
+
+	connMu   sync.Mutex
+	newConns map[net.Conn]struct{}
+	stopping bool
+}
+
+// ValidateStatus accepts final HTTP status codes and 0 for the default.
+func ValidateStatus(status int) error {
+	if status != 0 && (status < 200 || status > 599) {
+		return fmt.Errorf("response status %d must be a final HTTP status (200–599)", status)
+	}
+	return nil
 }
 
 // Start binds and immediately serves cfg in background goroutines.
 func Start(cfg Config) (*Listener, error) {
+	l, err := Bind(cfg)
+	if err != nil {
+		return nil, err
+	}
+	l.Serve()
+	return l, nil
+}
+
+// Bind reserves the port without processing requests. Call Serve once setup
+// is complete, or Stop to release the port if setup fails.
+func Bind(cfg Config) (*Listener, error) {
+	if err := ValidateStatus(cfg.Status); err != nil {
+		return nil, err
+	}
 	host := cfg.Host
 	if host == "" {
 		host = "127.0.0.1"
 	}
 	status := cfg.Status
-	if status < 100 || status > 999 {
+	if status == 0 {
 		status = http.StatusOK
 	}
 	maxBody := cfg.MaxBodyBytes
@@ -62,10 +90,34 @@ func Start(cfg Config) (*Listener, error) {
 	if t, ok := ln.Addr().(*net.TCPAddr); ok {
 		port = t.Port
 	}
-	l := &Listener{host: host, port: port, onDelivery: cfg.OnDelivery}
-	l.srv = &http.Server{Handler: l.handler(status, maxBody)}
-	go func() { _ = l.srv.Serve(ln) }()
+	l := &Listener{
+		ln: ln, host: host, port: port, onDelivery: cfg.OnDelivery,
+		newConns: make(map[net.Conn]struct{}),
+	}
+	l.srv = &http.Server{
+		Handler: l.handler(status, maxBody), DisableGeneralOptionsHandler: true,
+		ConnState: l.trackNewConn,
+	}
 	return l, nil
+}
+
+// Serve starts processing requests on the bound port in the background.
+func (l *Listener) Serve() {
+	go func() { _ = l.srv.Serve(l.ln) }()
+}
+
+func (l *Listener) trackNewConn(conn net.Conn, state http.ConnState) {
+	l.connMu.Lock()
+	defer l.connMu.Unlock()
+	if state != http.StateNew {
+		delete(l.newConns, conn)
+		return
+	}
+	if l.stopping {
+		_ = conn.Close()
+		return
+	}
+	l.newConns[conn] = struct{}{}
 }
 
 // Port returns the port actually bound, which may differ from Config.Port
@@ -88,6 +140,17 @@ func (l *Listener) URL() string {
 // so a torn request can never complete (and be recorded) after Stop
 // returns.
 func (l *Listener) Stop(ctx context.Context) error {
+	// A new connection may wait indefinitely for its first request. Close
+	// these immediately, leaving active captures for Shutdown to drain.
+	l.connMu.Lock()
+	l.stopping = true
+	for conn := range l.newConns {
+		_ = conn.Close()
+	}
+	l.connMu.Unlock()
+
+	// A listener that never entered Serve is still ours to release.
+	defer l.ln.Close()
 	if err := l.srv.Shutdown(ctx); err != nil {
 		_ = l.srv.Close() // in-flight handlers exceeded ctx: cut them
 		return fmt.Errorf("listener: shutdown: %w", err)
@@ -116,11 +179,15 @@ func (l *Listener) handler(status int, maxBody int64) http.Handler {
 			Method:         r.Method,
 			Path:           r.URL.EscapedPath(),
 			Query:          r.URL.RawQuery,
+			ForceQuery:     r.URL.ForceQuery,
 			Headers:        cloneHeaders(r.Header),
 			Body:           body,
 			SrcIP:          hostOnly(r.RemoteAddr),
 			ResponseStatus: status,
 			Truncated:      truncated,
+		}
+		if r.Host != "" {
+			d.Headers["Host"] = []string{r.Host}
 		}
 		h := w.Header()
 		h.Set("Content-Type", "text/plain")

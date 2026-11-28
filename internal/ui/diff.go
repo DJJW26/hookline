@@ -64,34 +64,48 @@ func lineDiff(oldLines, newLines []string) []diffLine {
 }
 
 // renderDiff renders the diff body for the review pane, wrapped to width.
-func renderDiff(st style.Styles, oldBody, newBody []byte, width int) string {
+func renderDiff(st style.Styles, oldBody, newBody []byte, width int) (string, bool) {
 	oldLines := splitLines(string(oldBody))
 	newLines := splitLines(string(newBody))
 	if len(oldLines) > maxDiffLines || len(newLines) > maxDiffLines {
-		return st.Note.Render("diff too large to review — send will use the edited body")
+		return st.Wrap(st.Note.Render("Diff too large to review. Replay unavailable."), width), false
 	}
 	var b strings.Builder
 	b.WriteString(st.DiffHunk.Render("--- received") + "\n")
 	b.WriteString(st.DiffHunk.Render("+++ edited") + "\n")
 	for _, dl := range lineDiff(oldLines, newLines) {
 		var ln string
+		text := style.EscapeInline(dl.text)
 		switch dl.kind {
 		case '+':
-			ln = st.DiffAdd.Render("+" + dl.text)
+			ln = st.DiffAdd.Render("+" + text)
 		case '-':
-			ln = st.DiffDel.Render("-" + dl.text)
+			ln = st.DiffDel.Render("-" + text)
 		default:
-			ln = " " + dl.text
+			ln = " " + text
 		}
 		b.WriteString(ln)
 		b.WriteString("\n")
 	}
 	// Long edited lines (minified JSON, base64) must wrap, never overflow.
-	return st.Wrap(b.String(), width)
+	return st.Wrap(strings.TrimSuffix(b.String(), "\n"), width), true
+}
+
+func (p *pendingEdit) review(st style.Styles, width int) ([]string, bool) {
+	if p.reviewLines == nil || p.reviewWidth != width {
+		content, reviewable := renderDiff(st, p.orig.Body, p.next.Body, width)
+		if p.next.Truncated {
+			warning := st.Note.Render("Body was truncated. Replay unavailable.")
+			content = st.Wrap(warning, width) + "\n" + content
+		}
+		p.reviewLines = strings.Split(content, "\n")
+		p.reviewWidth = width
+		p.reviewable = reviewable
+	}
+	return p.reviewLines, p.reviewable
 }
 
 func splitLines(s string) []string {
-	s = strings.TrimSuffix(s, "\n")
 	if s == "" {
 		return nil
 	}

@@ -22,6 +22,7 @@ import (
 
 	"github.com/DJJW26/hookline/internal/delivery"
 	"github.com/DJJW26/hookline/internal/listener"
+	"github.com/DJJW26/hookline/internal/replay"
 	"github.com/DJJW26/hookline/internal/sign"
 	"github.com/DJJW26/hookline/internal/store"
 	"github.com/DJJW26/hookline/internal/style"
@@ -46,7 +47,7 @@ func main() {
 	}
 }
 
-func run() error {
+func run() (runErr error) {
 	var (
 		port    = flag.Int("port", 4040, "port to listen on")
 		bind    = flag.String("bind", "127.0.0.1", "address to bind")
@@ -66,6 +67,12 @@ func run() error {
 	if err := checkSignProvider(*signP); err != nil {
 		return err
 	}
+	if err := replay.ValidateTarget(*target); err != nil {
+		return fmt.Errorf("--target: %w", err)
+	}
+	if err := listener.ValidateStatus(*status); err != nil {
+		return fmt.Errorf("--status: %w", err)
+	}
 	// The webhook secret never rides on the command line (it would leak
 	// into shell history); it comes from the environment instead.
 	signSecret := os.Getenv("HOOKLINE_SIGN_SECRET")
@@ -79,11 +86,34 @@ func run() error {
 	if err != nil {
 		return err
 	}
+	captures := &captureHistory{events: make(chan ui.CaptureEvent, 1024)}
+	ln, err := listener.Bind(listener.Config{
+		Host:       *bind,
+		Port:       *port,
+		Status:     *status,
+		OnDelivery: captures.record,
+	})
+	if err != nil {
+		return fmt.Errorf("listening on %s:%d: %w (is the port taken? try --port)", *bind, *port, err)
+	}
+
 	st, err := store.Open(dataDir)
+	defer func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		if err := ln.Stop(ctx); err != nil {
+			runErr = errors.Join(runErr, fmt.Errorf("stopping listener: %w", err))
+		} else {
+			close(captures.events)
+		}
+		if st != nil {
+			_ = st.Close()
+		}
+	}()
 	if err != nil {
 		return fmt.Errorf("opening store in %s: %w", dataDir, err)
 	}
-	defer st.Close()
+	captures.store = st
 	if *fresh {
 		// Rotate, never destroy: the previous history is kept aside as
 		// hookline-<timestamp>.jsonl (5 most recent backups retained).
@@ -102,23 +132,20 @@ func run() error {
 	cfgFile := loadConfig(dataDir)
 	targetURL := strings.TrimSuffix(*target, "/")
 	if targetURL == "" {
-		targetURL = cfgFile.Target
+		if err := replay.ValidateTarget(cfgFile.Target); err != nil {
+			fmt.Fprintf(os.Stderr, "hookline: ignoring invalid saved replay target: %v\n", err)
+		} else {
+			targetURL = cfgFile.Target
+		}
 	}
-	if targetURL != cfgFile.Target {
-		cfgFile.Target = targetURL
-		_ = saveConfig(dataDir, cfgFile) // best effort; a read-only dir is not fatal
-	}
-
-	captures := &captureHistory{store: st, events: make(chan ui.CaptureEvent, 1024)}
-
-	ln, err := listener.Start(listener.Config{
-		Host:       *bind,
-		Port:       *port,
-		Status:     *status,
-		OnDelivery: captures.record,
-	})
-	if err != nil {
-		return fmt.Errorf("listening on %s:%d: %w (is the port taken? try --port)", *bind, *port, err)
+	if *target != "" && targetURL != cfgFile.Target {
+		updated := cfgFile
+		updated.Target = targetURL
+		if err := saveConfig(dataDir, updated); err != nil {
+			fmt.Fprintf(os.Stderr, "hookline: could not save --target (using it for this session): %v\n", err)
+		} else {
+			cfgFile = updated
+		}
 	}
 
 	model := ui.New(ui.Config{
@@ -130,9 +157,14 @@ func run() error {
 		Dropped:              &captures.dropped,
 		HistoryWriteFailures: &captures.writeFailures,
 		OnClear:              captures.clear,
-		TargetSave: func(t string) {
-			cfgFile.Target = t
-			_ = saveConfig(dataDir, cfgFile)
+		TargetSave: func(t string) error {
+			updated := cfgFile
+			updated.Target = t
+			if err := saveConfig(dataDir, updated); err != nil {
+				return err
+			}
+			cfgFile = updated
+			return nil
 		},
 		SignProvider: *signP,
 		SignSecret:   signSecret,
@@ -141,17 +173,11 @@ func run() error {
 	// Bubble Tea installs its own SIGINT/SIGTERM handlers that restore the
 	// terminal; nothing extra is needed here.
 	prog := tea.NewProgram(model, tea.WithAltScreen(), tea.WithMouseCellMotion())
+	ln.Serve()
 
 	if _, err := prog.Run(); err != nil && !errors.Is(err, tea.ErrProgramKilled) {
 		return fmt.Errorf("running interface: %w", err)
 	}
-
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-	defer cancel()
-	if err := ln.Stop(ctx); err != nil {
-		return fmt.Errorf("stopping listener: %w", err)
-	}
-	close(captures.events)
 	return nil
 }
 
@@ -229,7 +255,16 @@ func saveConfig(dataDir string, c appConfig) error {
 	if err != nil {
 		return err
 	}
-	return os.WriteFile(filepath.Join(dataDir, "config.json"), raw, 0o644)
+	file, err := os.CreateTemp(dataDir, ".config-*.json")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(file.Name())
+	_, writeErr := file.Write(raw)
+	if err := errors.Join(writeErr, file.Close()); err != nil {
+		return err
+	}
+	return os.Rename(file.Name(), filepath.Join(dataDir, "config.json"))
 }
 
 // resolveDataDir honours HOOKLINE_DATA_DIR, then falls back to the

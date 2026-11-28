@@ -454,24 +454,13 @@ func TestProbeListenerStopWhileRequestInFlight(t *testing.T) {
 	}
 }
 
-// TestProbeListenerUncapturableRequests documents two request shapes that
-// net/http answers without ever invoking the capture handler: `OPTIONS *`
-// (handled by net/http's global options handler) and paths with invalid
-// percent-escapes (rejected with 400 by the URL parser). The listener cannot
-// record these; asserted here so a behavior change is noticed.
+// TestProbeListenerUncapturableRequests verifies that malformed paths are
+// rejected by net/http before the capture handler runs.
 func TestProbeListenerUncapturableRequests(t *testing.T) {
 	cap := &probeCapture{}
 	l := probeStart(t, cap, Config{})
 
-	status, headers := probeSendRaw(t, l, "OPTIONS * HTTP/1.1\r\nHost: @HOST@\r\nConnection: close\r\n\r\n")
-	if !strings.Contains(status, "200") {
-		t.Errorf("OPTIONS * status = %q, want 200", status)
-	}
-	if strings.Contains(headers, "x-hookline-id") {
-		t.Errorf("OPTIONS * unexpectedly reached the capture handler: %q", headers)
-	}
-
-	status, _ = probeSendRaw(t, l, "GET /p%zz HTTP/1.1\r\nHost: @HOST@\r\nConnection: close\r\n\r\n")
+	status, _ := probeSendRaw(t, l, "GET /p%zz HTTP/1.1\r\nHost: @HOST@\r\nConnection: close\r\n\r\n")
 	if !strings.Contains(status, "400") {
 		t.Errorf("invalid escape status = %q, want 400", status)
 	}

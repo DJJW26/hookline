@@ -1,8 +1,5 @@
-// Package sign recomputes provider webhook signatures so a replayed
-// delivery verifies instead of being rejected as tampered: Stripe, GitHub
-// and Shopify all check an HMAC-SHA256 over the raw body, which a replay
-// (especially an edited one) invalidates. Compute returns the headers to
-// override on the replayed request. Standard library only.
+// Package sign recomputes provider webhook signatures over the outgoing
+// body and returns the headers to override on replay. Standard library only.
 package sign
 
 import (
@@ -27,9 +24,11 @@ type Params struct {
 }
 
 var providers = map[string]func(Params, []byte) (map[string]string, error){
-	"github":  computeGitHub,
-	"shopify": computeShopify,
-	"stripe":  computeStripe,
+	"cashfree": computeCashfree,
+	"github":   computeGitHub,
+	"razorpay": computeRazorpay,
+	"shopify":  computeShopify,
+	"stripe":   computeStripe,
 }
 
 // Supported lists the providers Compute knows, alphabetically.
@@ -56,6 +55,25 @@ func Compute(p Params, body []byte) (map[string]string, error) {
 func computeGitHub(p Params, body []byte) (map[string]string, error) {
 	return map[string]string{
 		"X-Hub-Signature-256": "sha256=" + hex.EncodeToString(hmacSHA256([]byte(p.Secret), body)),
+	}, nil
+}
+
+func computeRazorpay(p Params, body []byte) (map[string]string, error) {
+	return map[string]string{
+		"X-Razorpay-Signature": hex.EncodeToString(hmacSHA256([]byte(p.Secret), body)),
+	}, nil
+}
+
+// Cashfree Payment Gateway signs the decimal millisecond timestamp followed
+// immediately by the raw body. Both headers must use the same timestamp.
+func computeCashfree(p Params, body []byte) (map[string]string, error) {
+	timestamp := fmt.Sprintf("%d", p.Time.UnixMilli())
+	mac := hmac.New(sha256.New, []byte(p.Secret))
+	mac.Write([]byte(timestamp))
+	mac.Write(body)
+	return map[string]string{
+		"X-Webhook-Timestamp": timestamp,
+		"X-Webhook-Signature": base64.StdEncoding.EncodeToString(mac.Sum(nil)),
 	}, nil
 }
 

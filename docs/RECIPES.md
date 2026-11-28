@@ -1,6 +1,9 @@
 # Capture and replay recipes
 
-These recipes use a local test receiver that echoes the request path and JSON body. Use sample data and separate Hookline history for each recipe. The receiver listens on `127.0.0.1:3000` and Hookline listens on `127.0.0.1:4041`. Install [Hookline](../README.md#install) and Python 3 before starting.
+Use sample data and separate Hookline history for each recipe. The example
+receiver listens on `127.0.0.1:3000` and Hookline listens on
+`127.0.0.1:4041`. Install Hookline and Python 3 before starting.
+[Installation](../README.md#install)
 
 ## Local quickstart
 
@@ -126,6 +129,33 @@ py -3 -m venv .venv
 
 3. In another terminal, run `stripe trigger payment_intent.succeeded` in the same sandbox. Check that Hookline captured `/hooks/stripe?source=cli`. Press `q`, then start Hookline again with the same command **in the same terminal** so it keeps its history and secret. [Trigger command](https://docs.stripe.com/cli/trigger)
 4. Select the saved delivery and press `e`. Add `"hookline_test": true,` as the first property inside the top-level JSON object. Save and exit, then press `s` in diff review. In the receiver terminal, or under `enter` then `4` in Hookline, look for `"signature": "verified"`, `"edited": true`, and `"path": "/hooks/stripe?source=cli"`. The receiver verifies the exact bytes before decoding the JSON.
+
+## Razorpay and Cashfree Payment Gateway replay
+
+Use Hookline `v0.2.0` or newer for these two signers. Point it
+at your local test handler with signature verification enabled. The
+quickstart receiver can echo JSON, and its optional signature verifier is
+for Stripe. The signing flag applies when Hookline sends a replay. The test
+handler is responsible for checking the signature.
+
+| Provider | Flag | `HOOKLINE_SIGN_SECRET` | Headers replaced on replay |
+|---|---|---|---|
+| Razorpay | `--sign razorpay` | The test handler's Razorpay webhook secret | `X-Razorpay-Signature` |
+| Cashfree Payment Gateway | `--sign cashfree` | The test handler's Cashfree Payment Gateway client secret | `X-Webhook-Signature` and `X-Webhook-Timestamp` |
+
+1. Start your test handler and set `HOOKLINE_SIGN_SECRET` in the Hookline
+   terminal to the matching test secret. Use the masked prompt from the Stripe
+   recipe if you want to enter the value without echoing it.
+2. Set an isolated `HOOKLINE_DATA_DIR` as in the quickstart. Run
+   `hookline --port 4041 --target http://127.0.0.1:3000 --sign razorpay`
+   or replace `razorpay` with `cashfree`.
+3. POST a synthetic event to Hookline on the path your test handler expects.
+   Press `r` to resend it, or press `e`, save an edit, and press `s` in
+   diff review. Check the handler's verification result in the Response tab.
+   It verifies the incoming body bytes, and Cashfree also uses the fresh
+   timestamp sent with the replay.
+   [Razorpay verification](https://razorpay.com/docs/webhooks/validate-test)
+   · [Cashfree verification](https://www.cashfree.com/docs/payments/online/webhooks/signature-verification)
 
 ## GitHub webhook over a tunnel
 

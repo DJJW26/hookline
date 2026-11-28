@@ -37,9 +37,9 @@ type Config struct {
 	ListenURL  string // "" when not listening (offline viewing mode)
 	Events     <-chan CaptureEvent
 	Initial    []delivery.Delivery
-	Target     string                 // default replay target ("" = unset)
-	OnClear    func() (uint64, error) // clears history and returns the new generation
-	TargetSave func(target string)    // persists a new replay target (wired to config.json)
+	Target     string                    // default replay target ("" = unset)
+	OnClear    func() (uint64, error)    // clears history and returns the new generation
+	TargetSave func(target string) error // persists a new replay target (wired to config.json)
 	replayDo   func(context.Context, string, delivery.Delivery, ...replay.Option) (replay.Result, error)
 	// SignProvider enables signature re-signing on replay (from --sign):
 	// "" disables it; otherwise one of the internal/sign providers. When
@@ -74,6 +74,8 @@ type Model struct {
 	// maxSessionBytes cap is enforced without re-summing every body on
 	// each capture.
 	sessionBytes int
+	itemBuffer   []*delivery.Delivery
+	itemHead     int
 
 	focus focus
 	mode  mode
@@ -96,6 +98,7 @@ type Model struct {
 	target        string
 	pending       *pendingEdit
 	pendingReplay *pendingReplay
+	sendingEdit   *pendingEdit
 	toast         *toast
 	pendingOSC    string
 
@@ -116,6 +119,9 @@ const replayMaxEntries = 64
 // Older deliveries are evicted (they remain on disk in the store).
 const maxSessionBytes = 256 << 20
 
+// Bound per-delivery overhead independently of payload size.
+const maxSessionItems = 2048
+
 // searchBodyCap limits how much of a body participates in substring
 // search; beyond this, matches in the visible head are what matter.
 const searchBodyCap = 64 << 10
@@ -133,6 +139,7 @@ func New(cfg Config, st style.Styles, theme style.Theme) *Model {
 		seeded += len(d.Body)
 		items = append(items, &d)
 	}
+	cfg.Initial = nil // the model owns the seeded items from here
 	m := &Model{
 		cfg:          cfg,
 		st:           st,
@@ -166,14 +173,29 @@ func sessionBytes(items []*delivery.Delivery) int {
 	return n
 }
 
-// evictOld drops the oldest deliveries until the session stays under
-// maxSessionBytes, keeping the running sessionBytes counter and every
-// per-delivery cache (search haystacks, unread marks, pretty JSON, replay
-// outcomes) in lockstep — an entry whose delivery is gone is dead weight.
+// prependDelivery reserves space ahead of the newest-first slice so a
+// burst does not copy the entire live list for every delivery.
+func (m *Model) prependDelivery(d *delivery.Delivery) {
+	if m.itemHead == 0 {
+		if m.itemBuffer == nil {
+			m.itemBuffer = make([]*delivery.Delivery, 2*maxSessionItems)
+		}
+		m.itemHead = maxSessionItems
+		copy(m.itemBuffer[m.itemHead:], m.items)
+		clear(m.itemBuffer[:m.itemHead])
+	}
+	m.itemHead--
+	m.itemBuffer[m.itemHead] = d
+	m.items = m.itemBuffer[m.itemHead : m.itemHead+len(m.items)+1]
+}
+
+// evictOld applies both session limits and removes the corresponding
+// entries from the per-delivery caches. The newest delivery is kept.
 func (m *Model) evictOld() {
-	for m.sessionBytes > maxSessionBytes && len(m.items) > 1 {
+	for len(m.items) > maxSessionItems || (m.sessionBytes > maxSessionBytes && len(m.items) > 1) {
 		old := m.items[len(m.items)-1]
 		m.sessionBytes -= len(old.Body)
+		m.items[len(m.items)-1] = nil
 		m.items = m.items[:len(m.items)-1]
 		delete(m.searchCache, old.ID)
 		m.list.forget(old.ID)
@@ -181,6 +203,7 @@ func (m *Model) evictOld() {
 		delete(m.replayByID, old.ID)
 		delete(m.unsaved, old.ID)
 	}
+	m.visibleItems = nil
 	m.visibleDirty = true
 }
 
@@ -194,10 +217,6 @@ func waitForDelivery(ch <-chan CaptureEvent) tea.Cmd {
 		}
 		return d
 	}
-}
-
-func toastTick() tea.Cmd {
-	return tea.Tick(toastTTL, func(time.Time) tea.Msg { return toastExpiredMsg{} })
 }
 
 // Init starts the event pump and sets the terminal window title.
@@ -225,7 +244,7 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m, wait
 		}
 		d := msg.Delivery
-		m.items = append([]*delivery.Delivery{&d}, m.items...)
+		m.prependDelivery(&d)
 		m.sessionBytes += len(d.Body)
 		m.list.markUnread(d.ID)
 		if msg.HistoryError != nil {
@@ -247,7 +266,9 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m.applyEditorDone(msg)
 
 	case toastExpiredMsg:
-		m.toast = nil
+		if m.toast == msg.toast {
+			m.toast = nil
+		}
 		return m, nil
 
 	case clipDoneMsg:
@@ -278,6 +299,12 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 }
 
 func (m *Model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
+	if m.sendingEdit != nil {
+		if msg.String() == "q" || msg.String() == "ctrl+c" {
+			return m, tea.Quit
+		}
+		return m, nil
+	}
 	// Input modes swallow keys first.
 	switch m.mode {
 	case modeSearch, modeTarget:
@@ -424,6 +451,9 @@ func (m *Model) updateInput(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		}
 		m.input = newInput(m.input.label, "") // never leak prompt text
 		m.mode = modeNormal
+		if m.pending != nil {
+			m.mode = modeDiff
+		}
 		return m, nil
 	}
 	if !submit {
@@ -435,12 +465,21 @@ func (m *Model) updateInput(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	}
 	// Enter submitted the prompt.
 	if m.mode == modeTarget {
-		m.target = normalizeTarget(strings.TrimSpace(m.input.Value()))
-		m.pendingReplay = nil
-		if m.cfg.TargetSave != nil && m.target != "" {
-			m.cfg.TargetSave(m.target)
+		target := normalizeTarget(strings.TrimSpace(m.input.Value()))
+		if err := replay.ValidateTarget(target); err != nil {
+			return m, m.showToast(toastBad, "", err.Error())
 		}
+		if m.cfg.TargetSave != nil {
+			if err := m.cfg.TargetSave(target); err != nil {
+				return m, m.showToast(toastBad, "replay target save failed", err.Error())
+			}
+		}
+		m.target = target
+		m.pendingReplay = nil
 		m.mode = modeNormal
+		if m.pending != nil {
+			m.mode = modeDiff
+		}
 		if m.target == "" {
 			return m, m.showToast(toastNeutral, "", "replay target cleared")
 		}
@@ -460,14 +499,30 @@ func normalizeTarget(t string) string {
 }
 
 func (m *Model) updateDiff(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
+	p := m.pending
+	if p == nil {
+		m.mode = modeNormal
+		return m, nil
+	}
 	switch msg.String() {
 	case "s", "enter":
-		p := m.pending
-		m.pending = nil
-		m.mode = modeNormal
-		if p != nil {
-			return m, m.prepareReplay(p.next, p)
+		if m.width < 3 || m.bodyHeight() <= 3 {
+			return m, m.showToast(toastWarn, "", "resize the terminal to review the edit")
 		}
+		if _, reviewable := p.review(m.st, m.width-2); !reviewable {
+			return m, m.showToast(toastWarn, "", "diff too large to review — replay unavailable")
+		}
+		return m, m.prepareReplay(p.next, p)
+	case "j", "down":
+		p.scroll++
+	case "k", "up":
+		p.scroll = max(0, p.scroll-1)
+	case "pgdown", "ctrl+d":
+		p.scroll += max(1, m.bodyHeight()-3)
+	case "pgup", "ctrl+u":
+		p.scroll = max(0, p.scroll-max(1, m.bodyHeight()-3))
+	case "t":
+		return m.updateNormal(msg)
 	case "esc":
 		m.pending = nil
 		m.mode = modeNormal
@@ -490,7 +545,7 @@ func (m *Model) updateReplayConfirm(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		if _, fits := m.replayConfirmLines(p); fits {
 			m.pendingReplay = nil
 			m.mode = modeNormal
-			return m, m.sendReplay(p.delivery, p.target)
+			return m, m.sendReplay(p.delivery, p.target, p.edit)
 		}
 	case "n", "N", "esc":
 		m.cancelReplay(p)
@@ -499,9 +554,7 @@ func (m *Model) updateReplayConfirm(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		return m, tea.Quit
 	case "t":
 		m.cancelReplay(p)
-		if p.edit == nil {
-			return m.updateNormal(msg)
-		}
+		return m.updateNormal(msg)
 	}
 	return m, nil
 }
@@ -527,10 +580,13 @@ func (m *Model) updateConfirm(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			m.historyGeneration = generation
 		}
 		m.items = nil
+		m.itemBuffer = nil
+		m.itemHead = 0
+		m.visibleItems = nil
 		m.sessionBytes = 0 // the bodies it tracks are gone
 		m.list = newListModel()
 		m.searchCache = map[string]string{}
-		m.detail.prettyCache = map[string]string{}
+		clear(m.detail.prettyCache)
 		m.replayByID = map[string]replayInfo{}
 		m.visibleDirty = true
 		clear(m.unsaved)
@@ -596,6 +652,13 @@ func (m *Model) listRowAt(x, y int) (int, bool) {
 
 func (m *Model) applyReplayResult(msg replayResultMsg) (tea.Model, tea.Cmd) {
 	subject := msg.d.Method + " " + msg.d.URL()
+	if msg.edit != nil {
+		m.sendingEdit = nil
+		if msg.err != nil {
+			m.pending = msg.edit
+			m.mode = modeDiff
+		}
+	}
 	if msg.err != nil {
 		return m, m.showToast(toastBad, subject, msg.err.Error())
 	}
@@ -649,9 +712,16 @@ func (m *Model) prepareReplay(d delivery.Delivery, edit *pendingEdit) tea.Cmd {
 	if m.target == "" {
 		return m.showToast(toastWarn, "", "no replay target — press t to set one")
 	}
+	if err := replay.ValidateTarget(m.target); err != nil {
+		return m.showToast(toastBad, "", err.Error())
+	}
 	if m.cfg.SignProvider != "" && m.cfg.SignSecret == "" {
 		return m.showToast(toastWarn, "", "--sign "+m.cfg.SignProvider+
 			" is set but HOOKLINE_SIGN_SECRET is empty — replay not sent")
+	}
+	if edit != nil {
+		m.pending = nil
+		m.mode = modeNormal
 	}
 	if !isLocalTarget(replay.RequestURL(m.target, d)) {
 		m.pendingReplay = &pendingReplay{delivery: d, target: m.target, edit: edit}
@@ -659,10 +729,14 @@ func (m *Model) prepareReplay(d delivery.Delivery, edit *pendingEdit) tea.Cmd {
 		m.toast = nil
 		return nil
 	}
-	return m.sendReplay(d, m.target)
+	return m.sendReplay(d, m.target, edit)
 }
 
-func (m *Model) sendReplay(d delivery.Delivery, target string) tea.Cmd {
+func (m *Model) sendReplay(d delivery.Delivery, target string, edit *pendingEdit) tea.Cmd {
+	if edit != nil {
+		m.sendingEdit = edit
+		m.toast = &toast{kind: toastNeutral, text: "sending edited replay…"}
+	}
 	provider, secret := m.cfg.SignProvider, m.cfg.SignSecret
 	do := m.cfg.replayDo
 	return func() tea.Msg {
@@ -677,7 +751,7 @@ func (m *Model) sendReplay(d delivery.Delivery, target string) tea.Cmd {
 			}))
 		}
 		res, err := do(ctx, target, d, opts...)
-		return replayResultMsg{d: d, target: target, res: res, err: err, resigned: provider}
+		return replayResultMsg{d: d, target: target, res: res, err: err, resigned: provider, edit: edit}
 	}
 }
 
@@ -703,13 +777,20 @@ func (m *Model) copyCurl(d delivery.Delivery) tea.Cmd {
 	if m.target != "" {
 		base = m.target
 	}
+	if err := replay.ValidateTarget(base); err != nil {
+		return m.showToast(toastBad, "", err.Error())
+	}
 	cmdText := replay.ToCurl(base, d)
+	if notice, blocked := strings.CutPrefix(cmdText, "# "); blocked {
+		return m.showToast(toastWarn, "", notice)
+	}
 	return copyText(cmdText, "cURL")
 }
 
 func (m *Model) showToast(kind toastKind, subject, text string) tea.Cmd {
-	m.toast = &toast{kind: kind, subject: subject, text: text}
-	return toastTick()
+	message := &toast{kind: kind, subject: subject, text: text}
+	m.toast = message
+	return tea.Tick(toastTTL, func(time.Time) tea.Msg { return toastExpiredMsg{toast: message} })
 }
 
 // visible returns the filtered deliveries, newest first. The result is

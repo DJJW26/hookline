@@ -34,7 +34,6 @@ func TestToCurlHeaderFlagsCount(t *testing.T) {
 			"B": {"2", "1"}, // values render in stored order
 			"A": {"0"},
 		},
-		Body: []byte("x"),
 	}
 	out := ToCurl("http://h", d)
 	// Header names render sorted regardless of map iteration order.
@@ -54,7 +53,30 @@ func TestToCurlHeaderFlagsCount(t *testing.T) {
 
 func TestToCurlKeepsMethodURLAndAtBodyLiteral(t *testing.T) {
 	d := delivery.Delivery{Method: "X'CUSTOM", Path: "/hook", Query: "items=[1-2]", Body: []byte("@literal")}
-	want := `curl --globoff -X 'X'\''CUSTOM' --url 'http://localhost:4040/hook?items=[1-2]' --data-raw '@literal'`
+	want := `curl --globoff --path-as-is -X 'X'\''CUSTOM' --url 'http://localhost:4040/hook?items=[1-2]' -H 'Content-Type:' --data-raw '@literal'`
+	if got := ToCurl("http://localhost:4040", d); got != want {
+		t.Fatalf("ToCurl() = %q, want %q", got, want)
+	}
+}
+
+func TestToCurlHeadUsesHeadMode(t *testing.T) {
+	d := delivery.Delivery{Method: "HEAD", Path: "/hook"}
+	want := "curl --globoff --path-as-is --head --url 'http://localhost:4040/hook'"
+	if got := ToCurl("http://localhost:4040", d); got != want {
+		t.Fatalf("ToCurl(HEAD) = %q, want %q", got, want)
+	}
+	d.Body = []byte("test")
+	if got := ToCurl("http://localhost:4040", d); !strings.HasPrefix(got, "# cURL export unavailable: HEAD request has a body") {
+		t.Fatalf("HEAD body produced an executable export: %q", got)
+	}
+}
+
+func TestToCurlPreservesDotSegmentsAndEmptyHeaders(t *testing.T) {
+	d := delivery.Delivery{
+		Method: "GET", Path: "/a/../hook",
+		Headers: map[string][]string{"X-Empty": {""}, "X-Mixed": {"", "value"}},
+	}
+	want := `curl --globoff --path-as-is -X 'GET' --url 'http://localhost:4040/a/../hook' -H 'X-Empty;' -H 'X-Mixed;' -H 'X-Mixed: value'`
 	if got := ToCurl("http://localhost:4040", d); got != want {
 		t.Fatalf("ToCurl() = %q, want %q", got, want)
 	}
@@ -72,6 +94,19 @@ func TestToCurlInvalidUTF8TreatedAsBinary(t *testing.T) {
 	got := ToCurl("http://localhost:4040", d)
 	if !strings.Contains(got, "binary body") {
 		t.Errorf("invalid UTF-8 should take the binary path, got %q", got)
+	}
+}
+
+func TestToCurlChecksBinaryBytesBeyondDisplayProbe(t *testing.T) {
+	for _, tail := range []string{"\x00", "\xff"} {
+		d := delivery.Delivery{
+			Method: "POST", Path: "/hook", Headers: map[string][]string{"Content-Type": {"application/json"}},
+			Body: []byte(strings.Repeat("x", 512) + tail),
+		}
+		got := ToCurl("http://localhost:4040", d)
+		if !strings.HasPrefix(got, "# cURL export unavailable: binary body (513 bytes)") || strings.Contains(got, tail) || strings.Contains(got, "curl --") {
+			t.Fatalf("binary body with tail %q was inlined: %q", tail, got)
+		}
 	}
 }
 

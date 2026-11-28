@@ -6,6 +6,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"strings"
 	"sync"
@@ -14,6 +15,57 @@ import (
 
 	"github.com/DJJW26/hookline/internal/delivery"
 )
+
+func TestStopClosesNewConnectionsWithoutWaiting(t *testing.T) {
+	l, err := Start(Config{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+		defer cancel()
+		_ = l.Stop(ctx)
+	})
+	conn, err := net.DialTimeout("tcp", strings.TrimPrefix(l.URL(), "http://"), time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	for deadline := time.Now().Add(time.Second); ; {
+		l.connMu.Lock()
+		tracked := len(l.newConns)
+		l.connMu.Unlock()
+		if tracked == 1 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("server never accepted idle connection")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
+	defer cancel()
+	if err := l.Stop(ctx); err != nil {
+		t.Fatalf("idle connection prevented shutdown: %v", err)
+	}
+}
+
+func TestStopReleasesBoundPortBeforeServing(t *testing.T) {
+	l, err := Bind(Config{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := l.Stop(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	rebound, err := Bind(Config{Port: l.Port()})
+	if err != nil {
+		t.Fatalf("bound port was not released: %v", err)
+	}
+	if err := rebound.Stop(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+}
 
 // Edge-case probes: unusual methods, encoded paths, duplicate headers,
 // gzip bodies, chunked transfer, boundary body sizes, concurrency, and
@@ -41,6 +93,17 @@ func (c *collector) get(i int) delivery.Delivery {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	return c.list[i]
+}
+
+func TestStartRejectsInterimStatus(t *testing.T) {
+	ln, err := Start(Config{Status: http.StatusEarlyHints})
+	if ln != nil {
+		_ = ln.Stop(t.Context())
+		t.Fatal("listener started with an interim status")
+	}
+	if err == nil || !strings.Contains(err.Error(), "final HTTP status") {
+		t.Fatalf("Start() error = %v, want an invalid final status error", err)
+	}
 }
 
 func TestCaptureUnusualMethodsAndPaths(t *testing.T) {

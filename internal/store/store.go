@@ -9,9 +9,11 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"path/filepath"
-	"sort"
+	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -44,7 +46,29 @@ func Open(dir string) (*Store, error) {
 	if err != nil {
 		return nil, fmt.Errorf("store: open %s: %w", path, err)
 	}
+	if err := terminateLastLine(f); err != nil {
+		_ = f.Close()
+		return nil, fmt.Errorf("store: recover %s: %w", path, err)
+	}
 	return &Store{path: path, f: f, w: bufio.NewWriter(f)}, nil
+}
+
+// Separate any unterminated record from the next append. This preserves a
+// complete record without a final newline and lets LoadLast skip a torn one.
+func terminateLastLine(f *os.File) error {
+	info, err := f.Stat()
+	if err != nil || info.Size() == 0 {
+		return err
+	}
+	var last [1]byte
+	if _, err := f.ReadAt(last[:], info.Size()-1); err != nil {
+		return err
+	}
+	if last[0] == '\n' {
+		return nil
+	}
+	_, err = f.WriteString("\n")
+	return err
 }
 
 // Append writes d as a single JSON line. Bodies larger than MaxBodyBytes are
@@ -158,13 +182,16 @@ func (s *Store) Clear() error {
 }
 
 // Rotate renames the current history file aside as
-// hookline-YYYYMMDD-HHMMSS.jsonl and starts a fresh one, keeping at most
-// maxKeep rotated files (oldest pruned first). It returns the backup path,
-// or "" when there was nothing to rotate. Unlike Clear, no history is ever
-// destroyed — this is what --fresh uses.
+// hookline-YYYYMMDD-HHMMSS.jsonl (with a sequence suffix on collisions)
+// and starts a fresh one, keeping at most maxKeep rotated files. It returns
+// the backup path, or "" when there was nothing to rotate.
 func (s *Store) Rotate(maxKeep int) (string, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	return s.rotate(maxKeep, time.Now())
+}
+
+func (s *Store) rotate(maxKeep int, now time.Time) (string, error) {
 	if s.f == nil {
 		return "", fmt.Errorf("store: %s is closed", s.path)
 	}
@@ -178,8 +205,13 @@ func (s *Store) Rotate(maxKeep int) (string, error) {
 	var backup string
 	if _, statErr := os.Stat(s.path); statErr == nil {
 		dir := filepath.Dir(s.path)
-		backup = filepath.Join(dir, backupName(time.Now()))
+		var err error
+		backup, err = reserveBackup(dir, now)
+		if err != nil {
+			return "", fmt.Errorf("store: rotate %s: %w", s.path, err)
+		}
 		if err := os.Rename(s.path, backup); err != nil {
+			_ = os.Remove(backup)
 			return "", fmt.Errorf("store: rotate %s: %w", s.path, err)
 		}
 		pruneBackups(dir, maxKeep)
@@ -194,20 +226,86 @@ func (s *Store) Rotate(maxKeep int) (string, error) {
 	return backup, nil
 }
 
-// backupName builds the rotated-file name for a point in time.
-func backupName(t time.Time) string {
-	return "hookline-" + t.Format("20060102-150405") + ".jsonl"
+// Reserve a name exclusively before renaming. The suffix sorts after the
+// unsuffixed name for the same second, and before the next second's backup.
+func reserveBackup(dir string, t time.Time) (string, error) {
+	base := "hookline-" + t.Format("20060102-150405")
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return "", err
+	}
+	next := 0
+	for _, entry := range entries {
+		suffix, ok := strings.CutPrefix(entry.Name(), base+"_")
+		if !ok {
+			continue
+		}
+		suffix, ok = strings.CutSuffix(suffix, ".jsonl")
+		if !ok || len(suffix) != 20 {
+			continue
+		}
+		if sequence, err := strconv.Atoi(suffix); err == nil && sequence >= next && sequence < math.MaxInt {
+			next = sequence + 1
+		}
+	}
+	for i := next; i < math.MaxInt; i++ {
+		name := base + ".jsonl"
+		if i > 0 {
+			name = fmt.Sprintf("%s_%020d.jsonl", base, i)
+		}
+		path := filepath.Join(dir, name)
+		f, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o644)
+		if errors.Is(err, os.ErrExist) {
+			continue
+		}
+		if err != nil {
+			return "", err
+		}
+		if err := f.Close(); err != nil {
+			_ = os.Remove(path)
+			return "", err
+		}
+		return path, nil
+	}
+	return "", fmt.Errorf("backup name sequence exhausted for %s", base)
 }
 
 // pruneBackups removes the oldest rotated files beyond keep.
 func pruneBackups(dir string, keep int) {
-	matches, err := filepath.Glob(filepath.Join(dir, "hookline-*.jsonl"))
-	if err != nil || len(matches) <= keep {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
 		return
 	}
-	sort.Strings(matches) // timestamped names sort chronologically
-	for _, old := range matches[:len(matches)-keep] {
-		_ = os.Remove(old)
+	// ReadDir sorts by name, which also orders generated names chronologically.
+	var backups []string
+	for _, entry := range entries {
+		if !entry.Type().IsRegular() {
+			continue
+		}
+		name, ok := strings.CutPrefix(entry.Name(), "hookline-")
+		if !ok {
+			continue
+		}
+		name, ok = strings.CutSuffix(name, ".jsonl")
+		if !ok {
+			continue
+		}
+		stamp, suffix, hasSuffix := strings.Cut(name, "_")
+		const layout = "20060102-150405"
+		t, err := time.Parse(layout, stamp)
+		if err != nil || t.Format(layout) != stamp {
+			continue
+		}
+		if hasSuffix {
+			sequence, err := strconv.ParseUint(suffix, 10, 64)
+			if len(suffix) != 20 || err != nil || sequence == 0 {
+				continue
+			}
+		}
+		backups = append(backups, entry.Name())
+	}
+	for _, old := range backups[:max(0, len(backups)-max(0, keep))] {
+		_ = os.Remove(filepath.Join(dir, old))
 	}
 }
 

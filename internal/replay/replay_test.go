@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -27,6 +28,107 @@ type capturedReq struct {
 	host    string
 	headers http.Header
 	body    []byte
+}
+
+func TestServerWideOptionsPreservesTargetAndCapturesHost(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	captures := make(chan delivery.Delivery, 1)
+	ln, err := listener.Start(listener.Config{OnDelivery: func(d delivery.Delivery) { captures <- d }})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Stop(ctx)
+	req, err := http.NewRequestWithContext(ctx, http.MethodOptions, ln.URL(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.URL.Path = "*"
+	req.Host = "tenant.example:8080"
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.Header.Get("X-Hookline-ID") == "" {
+		t.Fatal("server-wide OPTIONS did not reach the capture handler")
+	}
+	var captured delivery.Delivery
+	select {
+	case captured = <-captures:
+	case <-ctx.Done():
+		t.Fatal("listener did not capture OPTIONS *")
+	}
+	if captured.Method != http.MethodOptions || captured.Path != "*" || http.Header(captured.Headers).Get("Host") != req.Host {
+		t.Fatalf("unexpected capture: %+v", captured)
+	}
+	target := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = fmt.Fprintf(w, "%s %s %s", r.Method, r.RequestURI, r.Host)
+	}))
+	target.Config.DisableGeneralOptionsHandler = true
+	target.Start()
+	defer target.Close()
+	res, err := Do(ctx, target.URL+"/api", captured)
+	want := "OPTIONS * " + strings.TrimPrefix(target.URL, "http://")
+	if err != nil || string(res.Body) != want {
+		t.Fatalf("receiver got %q, error %v, want %q", res.Body, err, want)
+	}
+	if got := ToCurl(target.URL+"/api", captured); !strings.Contains(got, "--request-target '*'") || strings.Contains(got, req.Host) {
+		t.Fatalf("cURL export did not preserve OPTIONS * with destination authority: %q", got)
+	}
+}
+
+func TestBareQuerySurvivesCaptureHistoryAndReplay(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	captures := make(chan delivery.Delivery, 1)
+	ln, err := listener.Start(listener.Config{OnDelivery: func(d delivery.Delivery) { captures <- d }})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Stop(ctx)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, ln.URL()+"/hook?", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	var captured delivery.Delivery
+	select {
+	case captured = <-captures:
+	case <-ctx.Done():
+		t.Fatal("listener did not capture request")
+	}
+	if !captured.ForceQuery || captured.URL() != "/hook?" {
+		t.Fatalf("captured URL = %q, want /hook?", captured.URL())
+	}
+	history, err := store.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer history.Close()
+	if err := history.Append(captured); err != nil {
+		t.Fatal(err)
+	}
+	saved, err := history.LoadLast(1)
+	if err != nil || len(saved) != 1 {
+		t.Fatalf("loading stored capture: got %d records, error %v", len(saved), err)
+	}
+
+	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.WriteString(w, r.RequestURI)
+	}))
+	defer target.Close()
+	res, err := Do(ctx, target.URL, saved[0])
+	if err != nil || string(res.Body) != "/hook?" {
+		t.Fatalf("target received %q, replay error %v, want /hook?", res.Body, err)
+	}
+	if got := ToCurl(target.URL, saved[0]); !strings.Contains(got, "/hook?'") {
+		t.Fatalf("cURL export lost the bare query delimiter: %q", got)
+	}
 }
 
 func TestDoRejectsTruncatedCaptures(t *testing.T) {
@@ -290,13 +392,13 @@ func TestToCurl(t *testing.T) {
 			notContains: []string{"--data-binary"},
 		},
 		{
-			name:    "binary body gets trailing comment instead of inline data",
+			name:    "binary body gets a non-executable notice",
 			baseURL: "http://localhost:3000",
 			d:       binaryD,
 			contains: []string{
-				"  # binary body (3 bytes): save and pass --data-binary @file",
+				"# cURL export unavailable: binary body (3 bytes)",
 			},
-			notContains: []string{"--data-binary '"},
+			notContains: []string{"curl --", "http://localhost:3000", "--data-binary"},
 		},
 		{
 			name:    "multiple header values become separate flags",
