@@ -145,7 +145,7 @@ func run() (runErr error) {
 	// Replay target: --target wins, otherwise the last one used (persisted
 	// in the data dir) so a new terminal never starts targetless.
 	cfgFile := loadConfig(dataDir)
-	targetURL := strings.TrimSuffix(*target, "/")
+	targetURL := *target
 	if targetURL == "" {
 		if err := replay.ValidateTarget(cfgFile.Target); err != nil {
 			fmt.Fprintf(os.Stderr, "hookline: ignoring invalid saved replay target: %v\n", err)

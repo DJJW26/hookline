@@ -6,6 +6,8 @@ import (
 	"sync/atomic"
 	"testing"
 
+	tea "github.com/charmbracelet/bubbletea"
+
 	"github.com/DJJW26/hookline/internal/delivery"
 )
 
@@ -64,5 +66,67 @@ func TestSuccessfulClearSkipsQueuedHistory(t *testing.T) {
 	m.Update(CaptureEvent{Delivery: fresh, HistoryGeneration: 1})
 	if len(m.items) != 1 || m.items[0].ID != fresh.ID {
 		t.Fatal("only captures from the new generation should appear after clear")
+	}
+}
+
+func TestInlineEditorTracksHistoryClear(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		clearErr     error
+		captureFirst bool
+	}{
+		{name: "clear result first"},
+		{name: "new capture first", captureFirst: true},
+		{name: "clear fails", clearErr: errors.New("access denied")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			original := testDelivery("POST", "/original", "original")
+			m := newTestApp(t, []delivery.Delivery{original})
+			m.cfg.OnClear = func() (uint64, error) { return 1, tc.clearErr }
+			sendKey(t, m, "x")
+			_, clear := m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("y")})
+			m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("e")})
+			if m.inlineEditor == nil {
+				t.Fatal("expected the inline editor to open while clear was pending")
+			}
+			m.inlineEditor.field.SetValue("edited")
+			if tc.captureFirst {
+				fresh := testDelivery("POST", "/fresh", "fresh")
+				m.Update(CaptureEvent{Delivery: fresh, HistoryGeneration: 1})
+				if m.inlineEditor != nil || m.mode != modeNormal {
+					t.Fatal("the new capture generation should close the obsolete editor immediately")
+				}
+			}
+			m.Update(clear())
+			m.Update(tea.KeyMsg{Type: tea.KeyCtrlS})
+			if tc.clearErr != nil {
+				if m.pending == nil || string(m.pending.next.Body) != "edited" || m.mode != modeDiff {
+					t.Fatal("a failed clear should preserve the active editor and its changes")
+				}
+			} else if m.inlineEditor != nil || m.pending != nil || m.mode != modeNormal {
+				t.Fatal("a successful clear should leave no editor or draft for the cleared capture")
+			}
+		})
+	}
+}
+
+func TestClearRejectsLateExternalEditorResult(t *testing.T) {
+	// An invalid editor command produces the real completion message without
+	// launching a child process. Supply edited bytes to simulate a saved file.
+	t.Setenv("EDITOR", `"unterminated`)
+	original := testDelivery("POST", "/original", "original")
+	m := newTestApp(t, []delivery.Delivery{original})
+	m.cfg.OnClear = func() (uint64, error) { return 1, nil }
+	sendKey(t, m, "x")
+	_, clear := m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("y")})
+	_, editor := m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("E")})
+	late := editor().(editorDoneMsg)
+	late.err, late.body = nil, []byte("edited")
+
+	m.Update(clear())
+	notice := m.toast
+	m.Update(late)
+	if m.pending != nil || m.mode != modeNormal || m.toast != notice {
+		t.Fatal("a stale editor completion should neither reopen a draft nor replace the clear notice")
 	}
 }

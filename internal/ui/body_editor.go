@@ -19,6 +19,7 @@ type bodyEditor struct {
 	field    textarea.Model
 	crlf     bool
 	focus    focus
+	revision uint64
 }
 
 func (m *Model) openInlineEditor(d delivery.Delivery) tea.Cmd {
@@ -46,7 +47,8 @@ func (m *Model) openInlineEditor(d delivery.Delivery) tea.Cmd {
 	}
 	field.Focus()
 	field, _ = field.Update(tea.KeyMsg{Type: tea.KeyCtrlHome})
-	m.inlineEditor = &bodyEditor{delivery: d, field: field, crlf: crlf, focus: m.focus}
+	m.editorRevision++
+	m.inlineEditor = &bodyEditor{delivery: d, field: field, crlf: crlf, focus: m.focus, revision: m.editorRevision}
 	m.mode = modeBodyEditor
 	m.resizeBodyEditor()
 	return nil
@@ -70,7 +72,7 @@ func (m *Model) updateBodyEditor(key tea.KeyMsg) (tea.Model, tea.Cmd) {
 			if edit.crlf {
 				value = strings.ReplaceAll(value, "\n", "\r\n")
 			}
-			return m.applyEditorDone(editorDoneMsg{d: edit.delivery, body: []byte(value)})
+			return m.applyEditorDone(editorDoneMsg{d: edit.delivery, body: []byte(value), revision: edit.revision})
 		}
 		return m, nil
 	default:

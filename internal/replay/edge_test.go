@@ -18,10 +18,9 @@ import (
 // duplicate header forwarding, and curl export quoting corners.
 
 func TestDoRedirectBehavior(t *testing.T) {
-	// The target says 302 → /elsewhere which returns 200. What does the
-	// caller see? Document the actual behavior; report if it silently
-	// follows.
+	var redirected atomic.Int32
 	final := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		redirected.Add(1)
 		w.WriteHeader(http.StatusOK)
 	}))
 	defer final.Close()
@@ -35,9 +34,11 @@ func TestDoRedirectBehavior(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Logf("redirect handling: reported status %d", res.StatusCode)
 	if res.StatusCode != http.StatusFound {
-		t.Logf("FINDING: replay follows redirects silently (reported %d, target returned 302)", res.StatusCode)
+		t.Errorf("replay status = %d, want %d", res.StatusCode, http.StatusFound)
+	}
+	if n := redirected.Load(); n != 0 {
+		t.Errorf("redirect destination received %d requests, want 0", n)
 	}
 }
 
@@ -76,6 +77,12 @@ func TestDoTrailingSlashAndPathTargets(t *testing.T) {
 	}
 	if seenPath != "/api/hook" {
 		t.Errorf("target with path: path = %q, want /api/hook", seenPath)
+	}
+	if _, err := Do(context.Background(), srv.URL+"/api//", d); err != nil {
+		t.Fatalf("target with repeated trailing slashes: %v", err)
+	}
+	if seenPath != "/api//hook" {
+		t.Errorf("target with repeated trailing slashes: path = %q, want /api//hook", seenPath)
 	}
 }
 

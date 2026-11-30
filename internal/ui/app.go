@@ -99,25 +99,26 @@ type Model struct {
 	// (row badges + the response tab); bounded by replayMaxEntries.
 	replayByID map[string]replayInfo
 
-	target        string
-	pending       *pendingEdit
-	pendingReplay *pendingReplay
-	sendingEdit   *pendingEdit
-	fixtureDraft  []byte
-	toast         *toast
-	pendingOSC    string
-	oscVersion    uint64
-	settings      *settingsModel
-	inlineEditor  *bodyEditor
-	draftVisible  bool
-	replayPending bool
-	replaySerial  uint64
-	clearing      bool
-	targetSaving  bool
-	fixtureSaving bool
-	helpOffset    int
-	motion        motionState
-	preview       previewWork
+	target         string
+	pending        *pendingEdit
+	pendingReplay  *pendingReplay
+	sendingEdit    *pendingEdit
+	fixtureDraft   []byte
+	toast          *toast
+	pendingOSC     string
+	oscVersion     uint64
+	settings       *settingsModel
+	inlineEditor   *bodyEditor
+	editorRevision uint64
+	draftVisible   bool
+	replayPending  bool
+	replaySerial   uint64
+	clearing       bool
+	targetSaving   bool
+	fixtureSaving  bool
+	helpOffset     int
+	motion         motionState
+	preview        previewWork
 
 	width, height int
 }
@@ -544,7 +545,7 @@ func (m *Model) updateNormal(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 				return m, m.showToast(toastWarn, "", "d opens the current draft · D discards it")
 			}
 			if msg.String() == "E" {
-				return m, openEditor(*sel)
+				return m, m.openEditor(*sel)
 			}
 			return m, m.openInlineEditor(*sel)
 		}
@@ -661,7 +662,7 @@ func (m *Model) updateDiff(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	case "e":
 		return m, m.openInlineEditor(p.next)
 	case "E":
-		return m, openEditor(p.next)
+		return m, m.openEditor(p.next)
 	case "j", "down":
 		p.scroll++
 	case "k", "up":
@@ -901,6 +902,9 @@ func (m *Model) applyReplayResult(msg replayResultMsg) (tea.Model, tea.Cmd) {
 }
 
 func (m *Model) applyEditorDone(msg editorDoneMsg) (tea.Model, tea.Cmd) {
+	if msg.revision != m.editorRevision {
+		return m, nil
+	}
 	if msg.err != nil {
 		return m, m.showToast(toastBad, "", "editor: "+msg.err.Error())
 	}

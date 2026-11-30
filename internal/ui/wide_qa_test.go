@@ -25,7 +25,8 @@ func TestEditorSettingsAndQuotedArguments(t *testing.T) {
 		t.Fatalf("parsed editor command = %q, %v, want %q", args, err, want)
 	}
 	t.Setenv("EDITOR", `"unterminated`)
-	msg, ok := openEditor(testDelivery("POST", "/hook", "body"))().(editorDoneMsg)
+	m := newTestApp(t, nil)
+	msg, ok := m.openEditor(testDelivery("POST", "/hook", "body"))().(editorDoneMsg)
 	if !ok || msg.err == nil {
 		t.Fatal("malformed editor command should report an error")
 	}
