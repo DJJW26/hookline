@@ -4,14 +4,13 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"regexp"
 	"strings"
 	"unicode"
 	"unicode/utf8"
 
 	"github.com/charmbracelet/lipgloss"
-	"github.com/muesli/reflow/truncate"
-	"github.com/muesli/reflow/wordwrap"
-	hardwrap "github.com/muesli/reflow/wrap"
+	"github.com/charmbracelet/x/ansi"
 )
 
 // jsonKind classifies JSON tokens for colouring.
@@ -47,7 +46,7 @@ func (s Styles) JSON(src []byte, width int) string {
 // so it is safe to hand it a truncated slice of a larger document.
 func (s Styles) JSONPretty(pretty string, width int) string {
 	var b strings.Builder
-	for _, tk := range tokenizeJSON(pretty) {
+	for _, tk := range tokenizeJSON(escapeControls(pretty, true)) {
 		if tk.kind == jsonPlain {
 			b.WriteString(tk.text)
 			continue
@@ -59,7 +58,7 @@ func (s Styles) JSONPretty(pretty string, width int) string {
 
 // Plain renders arbitrary text, made visible-safe, wrapped to width.
 func (s Styles) Plain(src []byte, width int) string {
-	return wrap(s.Body.Render(escapeText(src)), width)
+	return wrap(s.Body.Render(escapeControls(string(src), true)), width)
 }
 
 // Form renders a urlencoded body as aligned key/value lines.
@@ -91,11 +90,15 @@ func (s Styles) Form(pairs [][2]string, width int) string {
 // Decode valid UTF-8 before checking C1 controls so ordinary multibyte
 // characters survive, and escape malformed bytes individually.
 func EscapeInline(src string) string {
+	return escapeControls(src, false)
+}
+
+func escapeControls(src string, keepNewlines bool) string {
 	var b strings.Builder
 	start := 0
 	for i := 0; i < len(src); {
 		r, size := utf8.DecodeRuneInString(src[i:])
-		if unicode.IsControl(r) || r == utf8.RuneError && size == 1 {
+		if (unicode.IsControl(r) && (!keepNewlines || r != '\n')) || r == utf8.RuneError && size == 1 {
 			b.WriteString(src[start:i])
 			if r == utf8.RuneError {
 				r = rune(src[i])
@@ -243,15 +246,36 @@ func tokenizeJSON(src string) []jsonToken {
 	return toks
 }
 
-// wrap breaks ANSI-coloured text at width: word wrap first for nice
-// breaks, then a hard wrap so unbreakable runs (a 2000-char token, a long
-// hex line) can never exceed the width. Width <= 0 returns the text
-// unchanged.
+var sgrSequence = regexp.MustCompile("\x1b\\[[0-9;:]*m")
+
+// wrap uses cell widths and preserves graphemes. A wrapped style is closed
+// and reopened across rows so a viewport can render any row independently.
 func wrap(s string, width int) string {
 	if width <= 0 {
 		return s
 	}
-	return hardwrap.String(wordwrap.String(s, width), width)
+	wrapped := ansi.Wrap(s, width, "")
+	if !strings.Contains(wrapped, "\x1b[") || !strings.Contains(wrapped, "\n") {
+		return wrapped
+	}
+	rows := strings.Split(wrapped, "\n")
+	var active string
+	for i, row := range rows {
+		prefix := active
+		for _, seq := range sgrSequence.FindAllString(row, -1) {
+			switch seq {
+			case ansi.ResetStyle, "\x1b[0m":
+				active = ""
+			default:
+				active += seq
+			}
+		}
+		rows[i] = prefix + row
+		if active != "" {
+			rows[i] += ansi.ResetStyle
+		}
+	}
+	return strings.Join(rows, "\n")
 }
 
 // Wrap re-exposes the ANSI-safe wrap for callers outside the package
@@ -266,24 +290,7 @@ func (s Styles) TruncateEnd(line string, width int) string {
 	if width <= 0 {
 		return line
 	}
-	return truncate.StringWithTail(line, uint(width), GlyphEllipsis)
-}
-
-// escapeText makes arbitrary bytes printable: control characters other than
-// newline and tab become their \xNN form.
-func escapeText(src []byte) string {
-	var b strings.Builder
-	for _, c := range src {
-		switch {
-		case c == '\n' || c == '\t':
-			b.WriteByte(c)
-		case c < 0x20 || c == 0x7F:
-			fmt.Fprintf(&b, "\\x%02x", c)
-		default:
-			b.WriteByte(c)
-		}
-	}
-	return b.String()
+	return ansi.Truncate(line, width, GlyphEllipsis)
 }
 
 func formatHex(chunk []byte) string {

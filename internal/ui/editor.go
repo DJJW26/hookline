@@ -2,6 +2,7 @@ package ui
 
 import (
 	"errors"
+	"io"
 	"os"
 	"os/exec"
 	"runtime"
@@ -21,46 +22,77 @@ import (
 // user's editor on it. The command it returns completes when the editor
 // exits, carrying the (possibly edited) file contents.
 func openEditor(d delivery.Delivery) tea.Cmd {
-	fields, err := editorArgs(resolveEditor())
-	if err != nil {
-		return func() tea.Msg { return editorDoneMsg{d: d, err: err} }
-	}
 	ext := ".txt"
 	if d.Kind() == delivery.KindJSON {
 		ext = ".json"
 	}
-	tmp, err := os.CreateTemp("", "hookline-*"+ext)
-	if err != nil {
-		return func() tea.Msg {
-			return editorDoneMsg{d: d, err: err}
-		}
-	}
-	if _, err := tmp.Write(d.Body); err != nil {
-		tmp.Close()
-		os.Remove(tmp.Name())
-		return func() tea.Msg {
-			return editorDoneMsg{d: d, err: err}
-		}
-	}
-	if err := tmp.Close(); err != nil {
-		os.Remove(tmp.Name())
-		return func() tea.Msg {
-			return editorDoneMsg{d: d, err: err}
-		}
-	}
-
-	name := tmp.Name()
-	cmd := exec.Command(fields[0], append(fields[1:], name)...)
-	return tea.ExecProcess(cmd, func(err error) tea.Msg {
-		body, readErr := os.ReadFile(name)
-		if removeErr := os.Remove(name); err == nil {
-			err = removeErr
-		}
-		if err == nil {
-			err = readErr
-		}
+	return editFile(d.Body, ext, 0, func(body []byte, err error) tea.Msg {
 		return editorDoneMsg{d: d, body: body, err: err}
 	})
+}
+
+func editFile(body []byte, ext string, limit int64, done func([]byte, error) tea.Msg) tea.Cmd {
+	failure := func(err error) tea.Cmd {
+		return func() tea.Msg { return done(nil, err) }
+	}
+	fields, err := editorArgs(resolveEditor())
+	if err != nil {
+		return failure(err)
+	}
+	process := &editorProcess{Cmd: exec.Command(fields[0], fields[1:]...), body: body, extension: ext}
+	// Prepare the input once Bubble Tea has handed off the terminal. No
+	// temp file is left waiting if the command never gets to run.
+	return tea.Exec(process, func(err error) tea.Msg {
+		if process.path == "" {
+			return done(nil, err)
+		}
+		var edited []byte
+		if err == nil {
+			edited, err = readEditedFile(process.path, limit)
+		}
+		return done(edited, errors.Join(err, os.Remove(process.path)))
+	})
+}
+
+type editorProcess struct {
+	*exec.Cmd
+	body      []byte
+	extension string
+	path      string
+}
+
+func (p *editorProcess) SetStdin(r io.Reader)  { p.Stdin = r }
+func (p *editorProcess) SetStdout(w io.Writer) { p.Stdout = w }
+func (p *editorProcess) SetStderr(w io.Writer) { p.Stderr = w }
+
+func (p *editorProcess) Run() error {
+	file, err := os.CreateTemp("", "hookline-*"+p.extension)
+	if err != nil {
+		return err
+	}
+	p.path = file.Name()
+	_, writeErr := file.Write(p.body)
+	if err := errors.Join(writeErr, file.Close()); err != nil {
+		return err
+	}
+	p.Args = append(p.Args, p.path)
+	return p.Cmd.Run()
+}
+
+func readEditedFile(path string, limit int64) ([]byte, error) {
+	if limit == 0 {
+		return os.ReadFile(path)
+	}
+	file, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer file.Close()
+	edited, err := io.ReadAll(io.LimitReader(file, limit+1))
+	if int64(len(edited)) > limit {
+		return nil, errors.New("edited fixture exceeds the file size limit")
+	}
+	return edited, err
 }
 
 // resolveEditor picks an editor: $EDITOR, then $VISUAL, then the platform

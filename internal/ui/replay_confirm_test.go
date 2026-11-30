@@ -12,6 +12,38 @@ import (
 	"github.com/DJJW26/hookline/internal/replay"
 )
 
+func TestDiffReviewBlocksOriginalReplayShortcuts(t *testing.T) {
+	original := testDelivery(http.MethodPost, "/hooks/source", "original")
+	latest := testDelivery(http.MethodPost, "/hooks/latest", "latest")
+	m := newTestApp(t, []delivery.Delivery{latest, original})
+	m.target = "http://127.0.0.1:3000"
+	const edited = "edited"
+	m.cfg.replayDo = func(_ context.Context, _ string, got delivery.Delivery, _ ...replay.Option) (replay.Result, error) {
+		if got.ID != original.ID || string(got.Body) != edited {
+			t.Fatalf("replay sent delivery %q with body %q", got.ID, got.Body)
+		}
+		return replay.Result{StatusCode: http.StatusAccepted}, nil
+	}
+	m.Update(editorDoneMsg{d: original, body: []byte(edited)})
+	draft := m.pending
+	for _, shortcut := range []string{"r", "R"} {
+		sendKey(t, m, shortcut)
+		if m.replayPending || m.pendingReplay != nil || m.mode != modeDiff || m.pending != draft {
+			t.Fatalf("%s should leave the draft open without starting a replay", shortcut)
+		}
+		if !strings.Contains(m.View(), "press s to send the edited draft") {
+			t.Fatalf("%s should show the edited replay shortcut", shortcut)
+		}
+	}
+	cmd := sendKey(t, m, "s")
+	if cmd == nil || !m.replayPending {
+		t.Fatal("s should schedule the edited replay")
+	}
+	if msg, ok := cmd().(replayResultMsg); !ok || msg.res.StatusCode != http.StatusAccepted {
+		t.Fatal("edited replay did not complete")
+	}
+}
+
 func TestRemoteReplayConfirmationSendsReviewedEditOnce(t *testing.T) {
 	in := testDelivery(http.MethodPost, "/hooks/source", `{"count":1}`)
 	in.Query = "source=demo"
@@ -82,8 +114,8 @@ func TestRemoteReplayConfirmationRequiresVisibleDestination(t *testing.T) {
 	in := testDelivery(http.MethodPost, "/hooks/source", "payload")
 	m := newTestApp(t, []delivery.Delivery{in})
 	m.target = "https://staging.example.test/" + strings.Repeat("path", 20)
-	m.Update(tea.WindowSizeMsg{Width: 40, Height: 6})
 	sendKey(t, m, "r")
+	m.Update(tea.WindowSizeMsg{Width: 40, Height: 6})
 	if cmd := sendKey(t, m, "Y"); cmd != nil || m.mode != modeReplayConfirm {
 		t.Fatal("confirmation should wait until the destination can be shown in full")
 	}

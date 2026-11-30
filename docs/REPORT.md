@@ -7,7 +7,8 @@ real running binary.
 
 This is the v0.1.0 build record. See the [README](../README.md) for current
 features, the [workplan](WORKPLAN.md) for release status and priorities, and
-the [QA findings](FINDINGS.md) for later validation.
+the [QA findings](FINDINGS.md) for later validation. See
+[AGENTS.md](../AGENTS.md) for the current code and test entry points.
 
 ## What was built
 

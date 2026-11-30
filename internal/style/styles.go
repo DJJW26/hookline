@@ -20,7 +20,8 @@ const (
 // Styles is the complete, immutable style sheet for one Theme. Construct it
 // once at startup and pass it down; the UI treats it as read-only.
 type Styles struct {
-	Theme Theme
+	Theme  Theme
+	Canvas lipgloss.Style
 
 	// Header line.
 	Brand    lipgloss.Style // "◆ hookline" wordmark
@@ -86,15 +87,16 @@ func New(t Theme) Styles {
 		BorderForeground(t.Border)
 
 	s := Styles{
-		Theme: t,
+		Theme:  t,
+		Canvas: base.Background(t.Canvas),
 
 		Brand:    base.Bold(true).Foreground(t.Accent),
 		HeaderID: lipgloss.NewStyle().Foreground(t.Dim),
-		Live:     lipgloss.NewStyle().Foreground(t.Accent2),
+		Live:     base.Bold(true).Foreground(t.Accent2),
 		Idle:     lipgloss.NewStyle().Foreground(t.Faint),
 
 		Panel:      panel,
-		PanelFocus: panel.BorderForeground(t.BorderFocus),
+		PanelFocus: panel.Border(lipgloss.NormalBorder()).BorderForeground(t.BorderFocus),
 		PanelTitle: base.Bold(true).Foreground(t.Title),
 		PanelNote:  lipgloss.NewStyle().Foreground(t.Faint),
 
@@ -107,12 +109,12 @@ func New(t Theme) Styles {
 		EmptyCode:       lipgloss.NewStyle().Foreground(t.Accent),
 
 		Tab:       lipgloss.NewStyle().Foreground(t.Dim),
-		TabActive: base.Bold(true).Foreground(t.Accent),
+		TabActive: base.Bold(true).Foreground(t.Accent).Background(t.SurfaceLive),
 		Body:      base,
 		Note:      lipgloss.NewStyle().Foreground(t.Warn),
 
 		Status:    lipgloss.NewStyle().Foreground(t.Dim),
-		StatusKey: lipgloss.NewStyle().Foreground(t.Base),
+		StatusKey: base.Bold(true).Foreground(t.Accent),
 		StatusDim: lipgloss.NewStyle().Foreground(t.Faint),
 		ToastGood: lipgloss.NewStyle().Foreground(t.Good),
 		ToastWarn: lipgloss.NewStyle().Foreground(t.Warn),
@@ -134,10 +136,43 @@ func New(t Theme) Styles {
 	return s
 }
 
+// FillCanvas paints the complete row, including the cells a terminal
+// would otherwise erase using its own default colors.
+func (s Styles) FillCanvas(line string, width int) string {
+	prefix, _, _ := strings.Cut(s.Canvas.Render("x"), "x")
+	if prefix == "" {
+		return line
+	}
+	line += strings.Repeat(" ", max(0, width-lipgloss.Width(line)))
+	return fillSurface(prefix, line)
+}
+
+// FillSelection preserves the selection tint across independently styled
+// cells such as HTTP methods and status badges.
+func (s Styles) FillSelection(line string, focused bool) string {
+	st := s.RowSelected
+	if focused {
+		st = s.RowSelectedLive
+	}
+	prefix, _, _ := strings.Cut(st.Render("x"), "x")
+	return fillSurface(prefix, line)
+}
+
+func fillSurface(prefix, line string) string {
+	if prefix == "" {
+		return line
+	}
+	const reset = "\x1b[0m"
+	// Lip Gloss resets SGR after each styled span. Reapply the enclosing
+	// surface after each reset while leaving explicit accent backgrounds.
+	line = strings.NewReplacer(reset, reset+prefix, "\x1b[m", reset+prefix).Replace(line)
+	return prefix + line + reset
+}
+
 // Method returns the style for an HTTP method verb, lower-cased for display.
 // Unknown verbs fall back to the Other colour so nothing ever renders unstyled.
 func (s Styles) Method(method string) lipgloss.Style {
-	var c lipgloss.Color
+	var c lipgloss.TerminalColor
 	switch strings.ToUpper(method) {
 	case "GET":
 		c = s.Theme.Methods.Get
@@ -167,7 +202,7 @@ func (s Styles) StatusStyle(code int) lipgloss.Style {
 	case code >= 200 && code < 300:
 		return lipgloss.NewStyle().Foreground(s.Theme.Good)
 	case code >= 300 && code < 400:
-		return lipgloss.NewStyle().Foreground(s.Theme.Dim)
+		return lipgloss.NewStyle().Foreground(s.Theme.Warn)
 	default:
 		return lipgloss.NewStyle().Foreground(s.Theme.Bad)
 	}

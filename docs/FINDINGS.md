@@ -325,3 +325,18 @@ idle connection still open. The replay signatures were checked by local
 receivers using test secrets. Four
 additional 32-worker runs saved and reloaded all 1,536 requests per run
 while leaving the client's idle connections open through shutdown.
+
+## 7. Post-v0.2.0 source QA
+
+| Issue | Verified fix |
+|---|---|
+| `r` or `R` in Diff Review could send a captured request | Both keys leave the draft open and show the `s` shortcut. The regression test checks that `s` sends the edited bytes. |
+| Missing and null fixture bodies could send an empty request and pass | Fixture replay rejects both before sending. A local receiver test also confirms that an explicit empty string still sends zero bytes. |
+| Neither editor could reopen the current draft | `e` and `E` open the current draft from Diff Review. Cancelling preserves the draft, and later edits are compared with the original capture. |
+| The wheel did not scroll long inline bodies | Wheel events over editor text move the caret and scroll the viewport. |
+
+The Go test suite and `go vet` passed. The Windows terminal smoke test
+reopened the same draft in both editors, verified the edited Cashfree
+replay at a local receiver, and scrolled a multiline body in both
+directions. The local Windows host lacked a cgo toolchain for the race
+detector.

@@ -13,17 +13,23 @@ import (
 
 // deliveriesDoneMsg is sent when the events channel closes.
 type deliveriesDoneMsg struct{}
+type captureBatch struct {
+	events []CaptureEvent
+	closed bool
+}
 
 // replayResultMsg reports the outcome of a replay attempt. resigned, when
 // non-empty, names the provider the request was re-signed for so the toast
 // can say so.
 type replayResultMsg struct {
-	d        delivery.Delivery
-	target   string
-	res      replay.Result
-	err      error
-	resigned string
-	edit     *pendingEdit
+	d          delivery.Delivery
+	target     string
+	res        replay.Result
+	err        error
+	resigned   string
+	edit       *pendingEdit
+	job        uint64
+	generation uint64
 }
 
 // editorDoneMsg is sent after $EDITOR exits; body is the edited payload.
@@ -31,6 +37,11 @@ type editorDoneMsg struct {
 	d    delivery.Delivery
 	body []byte
 	err  error
+}
+
+type diffPreparedMsg struct {
+	draft *pendingEdit
+	diff  preparedDiff
 }
 
 // toastExpiredMsg identifies the status-line toast whose timer expired.
@@ -41,7 +52,7 @@ type toastExpiredMsg struct{ toast *toast }
 type oscMsg string
 
 // oscFlushMsg clears the pending sequence after it has been rendered.
-type oscFlushMsg struct{}
+type oscFlushMsg struct{ version uint64 }
 
 // toast renders on the status line for a few seconds.
 type toast struct {
@@ -86,6 +97,10 @@ const (
 	modeConfirm            // confirming a destructive action
 	modeReplayConfirm      // confirming one specific remote send
 	modeHelp               // help overlay
+	modeFixturePath        // confirming a reviewed fixture file path
+	modeSettings
+	modeBodyEditor
+	modeDiscardDraft
 )
 
 // pendingEdit holds an edited delivery awaiting confirmation in modeDiff.
@@ -96,6 +111,8 @@ type pendingEdit struct {
 	reviewWidth int
 	reviewLines []string
 	reviewable  bool
+	calculation *preparedDiff
+	calculating bool
 }
 
 // pendingReplay binds confirmation to the captured request and target.
@@ -103,4 +120,8 @@ type pendingReplay struct {
 	delivery delivery.Delivery
 	target   string
 	edit     *pendingEdit
+	provider string
+	secret   string
+	offset   int
+	seenEnd  int
 }

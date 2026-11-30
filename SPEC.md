@@ -3,6 +3,7 @@
 **Status:** Historical MVP specification. Use the [README](README.md) and
 [architecture guide](docs/ARCHITECTURE.md) for current behavior, and the
 [workplan](docs/WORKPLAN.md) for active priorities.
+Start with [AGENTS.md](AGENTS.md) for a map of the current source and tests.
 **Name:** **Hookline** (folder/binary `hookline`; Go module `github.com/DJJW26/hookline`)
 **Stack:** Go + Charm (Bubble Tea, Lip Gloss, Bubbles, Huh)
 

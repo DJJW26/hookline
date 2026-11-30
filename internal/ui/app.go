@@ -6,6 +6,7 @@
 package ui
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"net"
@@ -54,6 +55,8 @@ type Config struct {
 	Dropped *atomic.Int64
 	// HistoryWriteFailures counts all failed saves, even if the UI queue was full.
 	HistoryWriteFailures *atomic.Int64
+	Runtime              RuntimeSettings
+	ReduceMotion         bool
 }
 
 // Model is the root Bubble Tea model.
@@ -87,9 +90,10 @@ type Model struct {
 
 	// visibleItems caches the filtered view; recompute only when items or
 	// filters change (search runs over cached haystacks, never per frame).
-	visibleItems []*delivery.Delivery
-	visibleDirty bool
-	searchCache  map[string]string // delivery ID → lowercased haystack
+	visibleItems     []*delivery.Delivery
+	visibleDirty     bool
+	searchCache      map[string]string // delivery ID → lowercased haystack
+	searchCacheBytes int
 
 	// replayByID remembers the most recent replay outcome per delivery
 	// (row badges + the response tab); bounded by replayMaxEntries.
@@ -99,8 +103,21 @@ type Model struct {
 	pending       *pendingEdit
 	pendingReplay *pendingReplay
 	sendingEdit   *pendingEdit
+	fixtureDraft  []byte
 	toast         *toast
 	pendingOSC    string
+	oscVersion    uint64
+	settings      *settingsModel
+	inlineEditor  *bodyEditor
+	draftVisible  bool
+	replayPending bool
+	replaySerial  uint64
+	clearing      bool
+	targetSaving  bool
+	fixtureSaving bool
+	helpOffset    int
+	motion        motionState
+	preview       previewWork
 
 	width, height int
 }
@@ -125,6 +142,7 @@ const maxSessionItems = 2048
 // searchBodyCap limits how much of a body participates in substring
 // search; beyond this, matches in the visible head are what matter.
 const searchBodyCap = 64 << 10
+const searchCacheLimit = 32 << 20
 
 // New constructs the app model.
 func New(cfg Config, st style.Styles, theme style.Theme) *Model {
@@ -197,6 +215,7 @@ func (m *Model) evictOld() {
 		m.sessionBytes -= len(old.Body)
 		m.items[len(m.items)-1] = nil
 		m.items = m.items[:len(m.items)-1]
+		m.searchCacheBytes = max(0, m.searchCacheBytes-len(m.searchCache[old.ID]))
 		delete(m.searchCache, old.ID)
 		m.list.forget(old.ID)
 		delete(m.detail.prettyCache, old.ID)
@@ -210,12 +229,28 @@ func (m *Model) evictOld() {
 // waitForDelivery turns channel reads into messages; re-armed after every
 // delivery so the pump never stalls.
 func waitForDelivery(ch <-chan CaptureEvent) tea.Cmd {
+	if ch == nil {
+		return nil
+	}
 	return func() tea.Msg {
 		d, ok := <-ch
 		if !ok {
 			return deliveriesDoneMsg{}
 		}
-		return d
+		batch := captureBatch{events: []CaptureEvent{d}}
+		for len(batch.events) < 32 {
+			select {
+			case next, ok := <-ch:
+				if !ok {
+					batch.closed = true
+					return batch
+				}
+				batch.events = append(batch.events, next)
+			default:
+				return batch
+			}
+		}
+		return batch
 	}
 }
 
@@ -232,38 +267,64 @@ func (m *Model) Init() tea.Cmd {
 
 // Update reduces one message into the next state. Layout recalculations and
 // every side effect are collected here, keeping View a pure renderer.
-func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
+func (m *Model) Update(msg tea.Msg) (model tea.Model, cmd tea.Cmd) {
+	defer func() {
+		if m.hasInlineInput() {
+			m.input.resize(m.width)
+		}
+		if preview := m.queueLargePreview(); preview != nil {
+			cmd = tea.Batch(cmd, preview)
+		}
+		m.syncInspector()
+	}()
 	switch msg := msg.(type) {
 	case tea.WindowSizeMsg:
 		m.width, m.height = msg.Width, msg.Height
+		m.resizeBodyEditor()
+		m.clampHelpOffset()
+		m.resetRemoteReview()
+		m.syncSelection(false)
 		return m, nil
 
 	case CaptureEvent:
-		wait := waitForDelivery(m.cfg.Events)
-		if msg.HistoryGeneration < m.historyGeneration {
-			return m, wait
-		}
-		d := msg.Delivery
-		m.prependDelivery(&d)
-		m.sessionBytes += len(d.Body)
-		m.list.markUnread(d.ID)
-		if msg.HistoryError != nil {
-			m.unsaved[d.ID] = true
-		}
-		m.evictOld()
-		if msg.HistoryError != nil {
-			return m, tea.Batch(wait, m.showToast(toastBad, "captured live · save failed", d.Method+" "+d.URL()+" · "+msg.HistoryError.Error()))
-		}
-		return m, wait
+		return m, m.ingest([]CaptureEvent{msg}, false)
+	case captureBatch:
+		return m, m.ingest(msg.events, msg.closed)
 
 	case deliveriesDoneMsg:
 		return m, nil
 
 	case replayResultMsg:
 		return m.applyReplayResult(msg)
+	case motionTick:
+		return m, m.advanceMotion()
+	case previewReadyMsg:
+		m.applyPreview(msg)
+		return m, nil
+	case targetSavedMsg:
+		return m.finishTargetSave(msg)
+	case historyClearedMsg:
+		return m.finishClear(msg)
+	case fixtureSavedMsg:
+		return m.finishFixtureSave(msg)
 
 	case editorDoneMsg:
 		return m.applyEditorDone(msg)
+	case diffPreparedMsg:
+		if m.pending == msg.draft {
+			m.pending.calculating = false
+			m.pending.calculation = &msg.diff
+			m.pending.reviewLines = nil
+		}
+		return m, nil
+
+	case fixtureEditedMsg:
+		if msg.err != nil {
+			return m, m.showToast(toastBad, "fixture editor", msg.err.Error())
+		}
+		m.fixtureDraft = msg.draft
+		m.mode = modeFixturePath
+		return m, nil
 
 	case toastExpiredMsg:
 		if m.toast == msg.toast {
@@ -283,60 +344,131 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		// ticker), so clear on a tick comfortably past that, not on the
 		// next message.
 		m.pendingOSC = string(msg)
-		return m, tea.Tick(oscFlushDelay, func(time.Time) tea.Msg { return oscFlushMsg{} })
+		m.oscVersion++
+		version := m.oscVersion
+		return m, tea.Tick(oscFlushDelay, func(time.Time) tea.Msg { return oscFlushMsg{version} })
 
 	case oscFlushMsg:
-		m.pendingOSC = ""
+		if m.oscVersion == msg.version {
+			m.pendingOSC = ""
+		}
 		return m, nil
 
 	case tea.MouseMsg:
 		return m.handleMouse(msg)
 
 	case tea.KeyMsg:
-		return m.handleKey(msg)
+		before := m.list.selectedID
+		isPageKey := keyPage(msg.String())
+		progress, scrollable := 0.0, false
+		if isPageKey && !m.cfg.ReduceMotion {
+			progress, scrollable = m.detailProgress()
+		}
+		_, cmd := m.handleKey(msg)
+		m.syncSelection(before != m.list.selectedID)
+		if isPageKey && scrollable && (m.mode == modeDiff || m.mode == modeNormal && m.focus == focusDetail) {
+			m.startPositionMotion(progress)
+		}
+		if tick := m.scheduleMotion(); tick != nil {
+			cmd = tea.Batch(cmd, tick)
+		}
+		return m, cmd
+	}
+	if m.mode == modeBodyEditor && m.inlineEditor != nil {
+		var cmd tea.Cmd
+		m.inlineEditor.field, cmd = m.inlineEditor.field.Update(msg)
+		return m, cmd
 	}
 	return m, nil
 }
 
 func (m *Model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
-	if m.sendingEdit != nil {
-		if msg.String() == "q" || msg.String() == "ctrl+c" {
+	keys := msg.String()
+	if keys == "ctrl+c" {
+		return m, tea.Quit
+	}
+	if m.bodyHeight() == 0 {
+		switch keys {
+		case "q":
 			return m, tea.Quit
+		case "esc":
+			// Allow cancellation of an overlay opened before the resize.
+		default:
+			return m, nil
 		}
-		return m, nil
 	}
 	// Input modes swallow keys first.
 	switch m.mode {
 	case modeSearch, modeTarget:
 		return m.updateInput(msg)
+	case modeFixturePath:
+		return m.updateFixturePath(msg)
 	case modeDiff:
 		return m.updateDiff(msg)
+	case modeBodyEditor:
+		return m.updateBodyEditor(msg)
 	case modeConfirm:
 		return m.updateConfirm(msg)
 	case modeReplayConfirm:
 		return m.updateReplayConfirm(msg)
 	case modeHelp:
 		return m.updateHelp(msg)
+	case modeSettings:
+		return m.updateSettings(msg)
+	case modeDiscardDraft:
+		switch msg.String() {
+		case "y", "Y", "enter":
+			m.pending = nil
+			m.draftVisible = false
+			m.mode = modeNormal
+		case "n", "N", "esc":
+			m.mode = m.returnMode()
+		}
+		return m, nil
 	}
 	return m.updateNormal(msg)
 }
 
 func (m *Model) updateNormal(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
+	if n, ok := tabNumber(msg.String()); ok {
+		m.draftVisible = false
+		m.mode = modeNormal
+		m.focus = focusDetail
+		m.detail.setTab(n - 1)
+		m.motion.positionFrames = 0
+		return m, nil
+	}
+	command := workspaceKey(msg)
+	if command != "" {
+		switch command {
+		case "settings":
+			m.openSettings()
+			return m, nil
+		case "draft":
+			if m.pending != nil {
+				m.showDraft()
+			}
+			return m, nil
+		case "discard":
+			if m.pending != nil {
+				m.mode = modeDiscardDraft
+			}
+			return m, nil
+		}
+	}
 	// Pane-scoped navigation first.
 	if m.focus == focusDetail {
 		switch msg.String() {
 		case "tab", "shift+tab":
 			m.focus = focusList
 			return m, nil
-		case "h", "left", "1", "2", "3", "4":
-			if n, ok := tabNumber(msg.String()); ok {
-				m.detail.setTab(n - 1)
-			} else {
-				m.detail.nextTab(-1)
-			}
+		case "h", "left":
+			m.detail.nextTab(-1)
+			m.motion.positionFrames = 0
 			return m, nil
 		case "l", "right":
 			m.detail.nextTab(1)
+			m.motion.positionFrames = 0
 			return m, nil
 		case "j", "down":
 			m.detail.scroll++
@@ -347,10 +479,10 @@ func (m *Model) updateNormal(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			}
 			return m, nil
 		case "pgdown", "ctrl+d":
-			m.detail.scroll += max(1, m.bodyHeight()-4)
+			m.detail.scroll += max(1, m.detailContentH())
 			return m, nil
 		case "pgup", "ctrl+u":
-			m.detail.scroll -= max(1, m.bodyHeight()-4)
+			m.detail.scroll -= max(1, m.detailContentH())
 			if m.detail.scroll < 0 {
 				m.detail.scroll = 0
 			}
@@ -361,19 +493,20 @@ func (m *Model) updateNormal(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		}
 	}
 
-	switch msg.String() {
-	case "ctrl+c":
+	switch command {
+	case "abort":
 		return m, tea.Quit
-	case "q":
+	case "quit":
 		return m, tea.Quit
-	case "?":
+	case "help":
+		m.helpOffset = 0
 		m.mode = modeHelp
 		return m, nil
-	case "tab":
+	case "focus":
 		m.focus = focusDetail
-		return m, nil
-	case "shift+tab":
-		m.focus = focusList
+		if msg.String() == "shift+tab" {
+			m.focus = focusList
+		}
 		return m, nil
 	}
 
@@ -405,13 +538,23 @@ func (m *Model) updateNormal(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		if len(m.items) > 0 {
 			return m, m.replaySelected(*m.items[0])
 		}
-	case "e":
+	case "e", "E":
 		if sel := m.selection(); sel != nil {
-			return m, openEditor(*sel)
+			if m.pending != nil || m.sendingEdit != nil {
+				return m, m.showToast(toastWarn, "", "d opens the current draft · D discards it")
+			}
+			if msg.String() == "E" {
+				return m, openEditor(*sel)
+			}
+			return m, m.openInlineEditor(*sel)
 		}
 	case "c":
 		if sel := m.selection(); sel != nil {
 			return m, m.copyCurl(*sel)
+		}
+	case "w":
+		if sel := m.selection(); sel != nil {
+			return m, m.startFixtureExport(*sel)
 		}
 	case "y":
 		if sel := m.selection(); sel != nil {
@@ -423,7 +566,7 @@ func (m *Model) updateNormal(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		return m, nil
 	case "/":
 		m.mode = modeSearch
-		m.input = newInput("find", "")
+		m.input = newInput("find", m.search)
 		return m, nil
 	case "f":
 		m.methodIdx = (m.methodIdx + 1) % len(m.methodCycle)
@@ -441,6 +584,9 @@ func (m *Model) updateNormal(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 }
 
 func (m *Model) updateInput(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
+	if m.mode == modeTarget && m.targetSaving {
+		return m, nil
+	}
 	submit, cancel := m.input.Update(msg)
 	if cancel {
 		// Esc in the find prompt also clears the filter, as the on-screen
@@ -450,10 +596,7 @@ func (m *Model) updateInput(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			m.visibleDirty = true
 		}
 		m.input = newInput(m.input.label, "") // never leak prompt text
-		m.mode = modeNormal
-		if m.pending != nil {
-			m.mode = modeDiff
-		}
+		m.mode = m.returnMode()
 		return m, nil
 	}
 	if !submit {
@@ -469,23 +612,9 @@ func (m *Model) updateInput(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		if err := replay.ValidateTarget(target); err != nil {
 			return m, m.showToast(toastBad, "", err.Error())
 		}
-		if m.cfg.TargetSave != nil {
-			if err := m.cfg.TargetSave(target); err != nil {
-				return m, m.showToast(toastBad, "replay target save failed", err.Error())
-			}
-		}
-		m.target = target
-		m.pendingReplay = nil
-		m.mode = modeNormal
-		if m.pending != nil {
-			m.mode = modeDiff
-		}
-		if m.target == "" {
-			return m, m.showToast(toastNeutral, "", "replay target cleared")
-		}
-		return m, m.showToast(toastNeutral, "", "replay target "+m.target)
+		return m.submitTarget(target)
 	}
-	m.mode = modeNormal
+	m.mode = m.returnMode()
 	return m, nil
 }
 
@@ -505,27 +634,52 @@ func (m *Model) updateDiff(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		return m, nil
 	}
 	switch msg.String() {
-	case "s", "enter":
-		if m.width < 3 || m.bodyHeight() <= 3 {
+	case "s", "enter", "Y":
+		if p.calculating {
+			return m, m.showToast(toastWarn, "", "diff is still preparing")
+		}
+		w, _ := m.diffSize()
+		if w < 3 || m.diffContentH() < 1 {
 			return m, m.showToast(toastWarn, "", "resize the terminal to review the edit")
 		}
-		if _, reviewable := p.review(m.st, m.width-2); !reviewable {
+		if _, reviewable := p.review(m.st, w-2); !reviewable {
 			return m, m.showToast(toastWarn, "", "diff too large to review — replay unavailable")
 		}
-		return m, m.prepareReplay(p.next, p)
+		if msg.String() == "Y" && m.target != "" && !isLocalTarget(replay.RequestURL(m.target, p.next)) &&
+			m.draftDestinationFits(w-2) {
+			if err := m.validateReplay(p.next); err != "" {
+				return m, m.showToast(toastWarn, "", err)
+			}
+			m.pending, m.draftVisible, m.mode = nil, false, modeNormal
+			return m, m.sendReplay(p.next, m.target, p)
+		}
+		if msg.String() != "Y" || m.target != "" && !isLocalTarget(replay.RequestURL(m.target, p.next)) {
+			return m, m.prepareReplay(p.next, p)
+		}
+	case "r", "R":
+		return m, m.showToast(toastWarn, "", "press s to send the edited draft")
+	case "e":
+		return m, m.openInlineEditor(p.next)
+	case "E":
+		return m, openEditor(p.next)
 	case "j", "down":
 		p.scroll++
 	case "k", "up":
 		p.scroll = max(0, p.scroll-1)
 	case "pgdown", "ctrl+d":
-		p.scroll += max(1, m.bodyHeight()-3)
+		p.scroll += max(1, m.diffContentH())
 	case "pgup", "ctrl+u":
-		p.scroll = max(0, p.scroll-max(1, m.bodyHeight()-3))
-	case "t":
+		p.scroll = max(0, p.scroll-max(1, m.diffContentH()))
+	case "t", ",", "?", "D":
 		return m.updateNormal(msg)
-	case "esc":
-		m.pending = nil
+	case "esc", "tab", "shift+tab", "h", "l", "1", "2", "3", "4":
+		m.draftVisible = false
 		m.mode = modeNormal
+		if msg.String() != "esc" {
+			return m.updateNormal(msg)
+		}
+	default:
+		return m.updateNormal(msg)
 	}
 	return m, nil
 }
@@ -536,7 +690,7 @@ func (m *Model) updateReplayConfirm(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		m.mode = modeNormal
 		return m, nil
 	}
-	if p.target != m.target {
+	if p.target != m.target || p.provider != m.cfg.SignProvider || p.secret != m.cfg.SignSecret {
 		m.cancelReplay(p)
 		return m, nil
 	}
@@ -545,6 +699,9 @@ func (m *Model) updateReplayConfirm(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		if _, fits := m.replayConfirmLines(p); fits {
 			m.pendingReplay = nil
 			m.mode = modeNormal
+			if p.edit != nil {
+				m.pending, m.draftVisible = nil, false
+			}
 			return m, m.sendReplay(p.delivery, p.target, p.edit)
 		}
 	case "n", "N", "esc":
@@ -552,47 +709,48 @@ func (m *Model) updateReplayConfirm(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	case "q", "ctrl+c":
 		m.cancelReplay(p)
 		return m, tea.Quit
-	case "t":
+	case "t", ",":
 		m.cancelReplay(p)
 		return m.updateNormal(msg)
+	case "down", "j":
+		m.scrollRemote(1)
+	case "up", "k":
+		m.scrollRemote(-1)
+	case "pgdown", "ctrl+d":
+		m.scrollRemote(max(1, m.bodyHeight()-1))
+	case "pgup", "ctrl+u":
+		m.scrollRemote(-max(1, m.bodyHeight()-1))
 	}
 	return m, nil
 }
 
 func (m *Model) cancelReplay(p *pendingReplay) {
 	m.pendingReplay = nil
-	m.mode = modeNormal
 	if p.edit != nil {
 		m.pending = p.edit
-		m.mode = modeDiff
+		m.draftVisible = true
 	}
+	m.mode = m.returnMode()
 }
 
 func (m *Model) updateConfirm(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	switch msg.String() {
 	case "y", "Y", "enter":
-		m.mode = modeNormal
-		if m.cfg.OnClear != nil {
-			generation, err := m.cfg.OnClear()
-			if err != nil {
-				return m, m.showToast(toastBad, "clear failed", err.Error())
-			}
-			m.historyGeneration = generation
+		m.mode = m.returnMode()
+		if m.clearing {
+			return m, nil
 		}
-		m.items = nil
-		m.itemBuffer = nil
-		m.itemHead = 0
-		m.visibleItems = nil
-		m.sessionBytes = 0 // the bodies it tracks are gone
-		m.list = newListModel()
-		m.searchCache = map[string]string{}
-		clear(m.detail.prettyCache)
-		m.replayByID = map[string]replayInfo{}
-		m.visibleDirty = true
-		clear(m.unsaved)
-		return m, m.showToast(toastNeutral, "", "cleared")
+		m.clearing = true
+		clearHistory := m.cfg.OnClear
+		if clearHistory == nil {
+			return m.finishClear(historyClearedMsg{generation: m.historyGeneration})
+		}
+		return m, func() tea.Msg {
+			gen, err := clearHistory()
+			return historyClearedMsg{generation: gen, err: err}
+		}
 	case "n", "N", "esc":
-		m.mode = modeNormal
+		m.mode = m.returnMode()
 	}
 	return m, nil
 }
@@ -600,28 +758,70 @@ func (m *Model) updateConfirm(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 func (m *Model) updateHelp(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	switch msg.String() {
 	case "?", "q", "esc":
-		m.mode = modeNormal
+		m.mode = m.returnMode()
+	case "up", "k":
+		m.helpOffset = max(0, m.helpOffset-1)
+	case "down", "j":
+		m.helpOffset++
+	case "pgup":
+		m.helpOffset = max(0, m.helpOffset-max(1, m.bodyHeight()-4))
+	case "pgdown":
+		m.helpOffset += max(1, m.bodyHeight()-4)
 	}
+	m.clampHelpOffset()
 	return m, nil
 }
 
 func (m *Model) handleMouse(msg tea.MouseMsg) (tea.Model, tea.Cmd) {
+	layout := m.workspace()
+	if layout.bodyH == 0 {
+		return m, nil
+	}
+	if m.mode == modeBodyEditor && m.inlineEditor != nil {
+		// The full-width editor has a top border, a title, and a bottom border.
+		text := paneRect{x: 1, y: layout.bodyY + 2, w: m.width - 2, h: layout.bodyH - 3}
+		if text.contains(msg.X, msg.Y) {
+			return m, m.inlineEditor.scroll(msg.Button)
+		}
+		return m, nil
+	}
 	// Overlays capture the screen; clicks and wheels there must not move
 	// the hidden list behind them.
+	if m.mode == modeReplayConfirm {
+		switch msg.Button {
+		case tea.MouseButtonWheelUp:
+			m.scrollRemote(-3)
+		case tea.MouseButtonWheelDown:
+			m.scrollRemote(3)
+		}
+		return m, nil
+	}
+	if m.mode == modeDiff && m.pending != nil && layout.detail.contains(msg.X, msg.Y) {
+		switch msg.Button {
+		case tea.MouseButtonWheelUp:
+			m.pending.scroll = max(0, m.pending.scroll-1)
+		case tea.MouseButtonWheelDown:
+			m.pending.scroll++
+		}
+	}
 	if m.mode != modeNormal {
 		return m, nil
 	}
 	switch msg.Button {
 	case tea.MouseButtonWheelUp, tea.MouseButtonWheelDown:
 		up := msg.Button == tea.MouseButtonWheelUp
-		if m.focus == focusDetail {
+		if layout.detail.contains(msg.X, msg.Y) {
 			if up && m.detail.scroll > 0 {
 				m.detail.scroll--
 			} else if !up {
 				m.detail.scroll++
 			}
-		} else {
+		} else if layout.list.contains(msg.X, msg.Y) {
+			before := m.list.selectedID
 			m.list.wheel(m.visible(), up, m.listContentH())
+			if m.list.selectedID != before {
+				m.syncSelection(true)
+			}
 		}
 	case tea.MouseButtonLeft:
 		if idx, ok := m.listRowAt(msg.X, msg.Y); ok {
@@ -629,7 +829,10 @@ func (m *Model) handleMouse(msg tea.MouseMsg) (tea.Model, tea.Cmd) {
 			if idx >= 0 && idx < len(vis) {
 				m.list.selectedID = vis[idx].ID
 				m.focus = focusList
+				m.syncSelection(true)
 			}
+		} else if layout.detail.contains(msg.X, msg.Y) {
+			m.focus = focusDetail
 		}
 	}
 	return m, nil
@@ -639,24 +842,36 @@ func (m *Model) handleMouse(msg tea.MouseMsg) (tea.Model, tea.Cmd) {
 // the header line, the panel border, the title row, and the pane the
 // click actually landed in. Row content spans screen lines [3, 3+contentH).
 func (m *Model) listRowAt(x, y int) (int, bool) {
-	const topOffset = 3 // header + panel top border + title row
-	if y < topOffset || y >= topOffset+m.listContentH() {
+	topOffset := m.listFirstY()
+	list := m.workspace().list
+	if list.h <= 0 || x < list.x || x >= list.x+list.w {
 		return 0, false
 	}
-	if m.splitPanes() && x > m.listWidth() {
-		// In split layout only the left pane belongs to the list.
+	if y < topOffset || y >= topOffset+m.listContentH() {
 		return 0, false
 	}
 	return m.list.offset + (y - topOffset), true
 }
 
 func (m *Model) applyReplayResult(msg replayResultMsg) (tea.Model, tea.Cmd) {
+	if msg.job != 0 {
+		if msg.job != m.replaySerial {
+			return m, nil
+		}
+		m.replayPending = false
+		if msg.generation != m.historyGeneration {
+			m.sendingEdit = nil
+			return m, nil
+		}
+	}
 	subject := msg.d.Method + " " + msg.d.URL()
 	if msg.edit != nil {
 		m.sendingEdit = nil
 		if msg.err != nil {
 			m.pending = msg.edit
-			m.mode = modeDiff
+			if m.mode == modeNormal {
+				m.showDraft()
+			}
 		}
 	}
 	if msg.err != nil {
@@ -689,14 +904,33 @@ func (m *Model) applyEditorDone(msg editorDoneMsg) (tea.Model, tea.Cmd) {
 	if msg.err != nil {
 		return m, m.showToast(toastBad, "", "editor: "+msg.err.Error())
 	}
-	if string(msg.body) == string(msg.d.Body) {
+	if bytes.Equal(msg.body, msg.d.Body) {
 		return m, m.showToast(toastNeutral, "", "no changes")
 	}
-	next := msg.d // keep the original ID so its row shows the replay response
+	original := msg.d
+	if draft := m.pending; draft != nil && draft.orig.ID == msg.d.ID {
+		original = draft.orig
+		if bytes.Equal(msg.body, original.Body) {
+			m.pending, m.pendingReplay = nil, nil
+			m.draftVisible, m.mode = false, modeNormal
+			return m, m.showToast(toastNeutral, "", "body matches the captured webhook")
+		}
+	}
+	next := original // keep the original ID so its row shows the replay response
 	next.Body = msg.body
 	m.pendingReplay = nil
-	m.pending = &pendingEdit{orig: msg.d, next: next}
-	m.mode = modeDiff
+	m.pending = &pendingEdit{orig: original, next: next}
+	m.showDraft()
+	oldLines, newLines := bytes.Count(original.Body, []byte{'\n'})+1, bytes.Count(msg.body, []byte{'\n'})+1
+	if oldLines <= maxDiffLines && newLines <= maxDiffLines && len(original.Body)+len(msg.body) <= maxDiffBytes &&
+		(oldLines*newLines > 16_384 || len(original.Body)+len(msg.body) > 64<<10) {
+		draft := m.pending
+		draft.calculating = true
+		m.toast = nil
+		return m, tea.Batch(func() tea.Msg {
+			return diffPreparedMsg{draft: draft, diff: calculateDiff(original.Body, msg.body)}
+		}, m.scheduleMotion())
+	}
 	return m, nil
 }
 
@@ -706,36 +940,49 @@ func (m *Model) replaySelected(d delivery.Delivery) tea.Cmd {
 
 // prepareReplay checks the request and prompts before sending to a remote host.
 func (m *Model) prepareReplay(d delivery.Delivery, edit *pendingEdit) tea.Cmd {
-	if d.Truncated {
-		return m.showToast(toastWarn, "", replay.ErrTruncatedBody.Error())
-	}
-	if m.target == "" {
-		return m.showToast(toastWarn, "", "no replay target — press t to set one")
-	}
-	if err := replay.ValidateTarget(m.target); err != nil {
-		return m.showToast(toastBad, "", err.Error())
-	}
-	if m.cfg.SignProvider != "" && m.cfg.SignSecret == "" {
-		return m.showToast(toastWarn, "", "--sign "+m.cfg.SignProvider+
-			" is set but HOOKLINE_SIGN_SECRET is empty — replay not sent")
-	}
-	if edit != nil {
-		m.pending = nil
-		m.mode = modeNormal
+	if err := m.validateReplay(d); err != "" {
+		return m.showToast(toastWarn, "", err)
 	}
 	if !isLocalTarget(replay.RequestURL(m.target, d)) {
-		m.pendingReplay = &pendingReplay{delivery: d, target: m.target, edit: edit}
+		m.pendingReplay = &pendingReplay{delivery: d, target: m.target, edit: edit,
+			provider: m.cfg.SignProvider, secret: m.cfg.SignSecret}
 		m.mode = modeReplayConfirm
 		m.toast = nil
+		m.resetRemoteReview()
 		return nil
+	}
+	if edit != nil {
+		m.pending, m.draftVisible, m.mode = nil, false, modeNormal
 	}
 	return m.sendReplay(d, m.target, edit)
 }
 
+func (m *Model) validateReplay(d delivery.Delivery) string {
+	if m.replayPending {
+		return "a replay is already in flight"
+	}
+	if d.Truncated {
+		return replay.ErrTruncatedBody.Error()
+	}
+	if m.target == "" {
+		return "no replay target — press t to set one"
+	}
+	if err := replay.ValidateTarget(m.target); err != nil {
+		return err.Error()
+	}
+	if m.cfg.SignProvider != "" && m.cfg.SignSecret == "" {
+		return "--sign " + m.cfg.SignProvider + " is set but HOOKLINE_SIGN_SECRET is empty — replay not sent"
+	}
+	return ""
+}
+
 func (m *Model) sendReplay(d delivery.Delivery, target string, edit *pendingEdit) tea.Cmd {
+	m.replaySerial++
+	m.replayPending = true
+	m.toast = nil
+	job, generation := m.replaySerial, m.historyGeneration
 	if edit != nil {
 		m.sendingEdit = edit
-		m.toast = &toast{kind: toastNeutral, text: "sending edited replay…"}
 	}
 	provider, secret := m.cfg.SignProvider, m.cfg.SignSecret
 	do := m.cfg.replayDo
@@ -751,7 +998,7 @@ func (m *Model) sendReplay(d delivery.Delivery, target string, edit *pendingEdit
 			}))
 		}
 		res, err := do(ctx, target, d, opts...)
-		return replayResultMsg{d: d, target: target, res: res, err: err, resigned: provider, edit: edit}
+		return replayResultMsg{d: d, target: target, res: res, err: err, resigned: provider, edit: edit, job: job, generation: generation}
 	}
 }
 
@@ -834,18 +1081,32 @@ func (m *Model) haystack(d *delivery.Delivery) string {
 		return h
 	}
 	var hb strings.Builder
+	const headerSearchCap = 16 << 10
 	for k, vs := range d.Headers {
-		hb.WriteString(k)
-		hb.WriteString(": ")
-		hb.WriteString(strings.Join(vs, ","))
-		hb.WriteString(" ")
+		if hb.Len() >= headerSearchCap {
+			break
+		}
+		hb.WriteString(k[:min(len(k), headerSearchCap-hb.Len())])
+		for _, v := range vs {
+			if hb.Len() >= headerSearchCap {
+				break
+			}
+			hb.WriteByte(' ')
+			hb.WriteString(v[:min(len(v), headerSearchCap-hb.Len())])
+		}
+		if hb.Len() < headerSearchCap {
+			hb.WriteByte(' ')
+		}
 	}
 	body := d.Body
 	if len(body) > searchBodyCap {
 		body = body[:searchBodyCap]
 	}
 	h := strings.ToLower(d.Method + " " + d.URL() + " " + hb.String() + " " + string(body))
-	m.searchCache[d.ID] = h
+	if len(h) <= searchCacheLimit-m.searchCacheBytes {
+		m.searchCache[d.ID] = h
+		m.searchCacheBytes += len(h)
+	}
 	return h
 }
 

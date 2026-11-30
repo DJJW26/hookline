@@ -36,13 +36,17 @@ This checklist records the published `v0.1.4` release.
 - [ ] **Check for repeat use.** Follow up about a second debugging session or a saved regression test. Done when the results record whether at least three participants reproduced a real issue and at least two reused Hookline or kept a test. Treat the counts as directional evidence.
 - [ ] **Choose one follow-up based on the pilot.** Favor fixture replay when users want to retain cases. Favor opt-in capture-and-forward when users repeatedly need traffic to reach their app immediately. If users return to existing tools, investigate their reasons before expanding the scope. Done when the next decision names the evidence behind it.
 
-## 4. Build the fixture workflow if the pilot supports it
+## 4. Validate the fixture workflow
 
-- [ ] **Add a synthetic regression fixture.** Use a realistic webhook shape, test-only credentials, an isolated test database, and stubbed downstream calls. Done when running the fixture cannot trigger real billing, email, or other external effects.
-- [ ] **Add one non-interactive fixture replay command.** Require an explicit fixture and loopback destination. Re-sign at send time with a test secret when needed. Use a timeout, bounded output, and predictable exit codes. Done when the same command runs without a terminal prompt and fails clearly on an unexpected result.
-- [ ] **Automate the regression in GitHub Actions.** Start the test receiver on the same runner and assert its behavior after replay. Done when the example fails with the original handler bug and passes with the fix, using the same fixture and command.
+The current source includes fixture export and replay. The pilot still
+needs to test whether developers use it again.
+
+- [x] **Add a synthetic regression fixture.** A Razorpay payment-capture fixture uses a test secret and an in-memory handler with no external effects.
+- [x] **Add one non-interactive fixture replay command.** It requires an explicit fixture and loopback IP, can re-sign with a test secret, and checks an expected status with a timeout.
+- [x] **Include the regression in the CI test suite.** The Go test matrix runs the in-memory receiver and asserts that the same delivery credits the order once. A local verification run with the deduplication check removed caught the double credit.
 - [ ] **Try the same case with a local coding agent.** Give the agent the synthetic fixture, let it reproduce the failure, and reuse the exact command for verification. Compare the effort with plain cURL and a checked-in payload. Done when the trial records where Hookline saves work and what output is exposed to the agent. Treat webhook text as untrusted data. A local tool’s output can still enter a hosted model’s context.
-- [ ] **Add reviewed fixture export if users repeatedly save captures.** Produce a separate, versioned fixture the user can inspect before sharing. Exclude sensitive headers by default and make body values reviewable. Done when a user can safely turn a chosen capture into a test without modifying the original record.
+- [x] **Add reviewed fixture export.** The TUI opens a versioned draft with selected metadata headers and an editable body before prompting for a new file path. Capture history stays intact. [Fixture recipe](RECIPES.md#webhook-regression-fixtures)
+- [x] **Require an explicit fixture body.** Replay rejects a missing or null body before sending. An explicit empty string sends zero bytes.
 - [ ] **Add scripted inspection if users need programmatic selection.** Start with bounded, metadata-first JSON and stable delivery IDs. Done when a script can select a capture without scraping the TUI or reading full bodies by default.
 - [ ] **Evaluate MCP if users can name a workflow the CLI handles poorly.** Define a local, read-only interface for that workflow. Done when a small prototype demonstrates a clear improvement with an explicit data boundary, or the evaluation records why the CLI is sufficient.
 
@@ -57,3 +61,14 @@ This checklist records the published `v0.1.4` release.
 - [ ] **Choose a package channel if it solves observed friction.** Compare npm, Homebrew, and Scoop against users’ existing tooling, platform coverage, and maintenance cost. Done when the decision records the audience and expected benefit. GitHub binaries can remain the only maintained channel if they meet the need.
 - [ ] **Publish to the chosen package channel if one is selected.** Distribute the same version as the GitHub release. Done when install and upgrade work on the supported platforms and the package reports the correct version.
 - [ ] **List Hookline where terminal users discover tools.** Use the verified GitHub release and demo to prepare a Terminal Trove submission once the walkthrough works for new users. Done when the listing points to the maintained release. [Terminal Trove submission criteria](https://terminaltrove.com/submit/)
+
+## 7. Verify the next GitHub release
+
+- [x] **Verify the post-`v0.2.0` QA fixes on Windows.** Cover draft replay,
+  missing fixture bodies, reopening the draft in each editor, and wheel
+  scrolling. [QA record](FINDINGS.md#7-post-v020-source-qa)
+- [ ] **Run the release CI matrix on the candidate commit.** Verify the
+  race suite and smoke-test the built archives on all three platforms.
+- [ ] **Publish and verify the next tagged release.** Match the archives
+  and checksums with the tagged workflow output and verify the reported
+  version from a downloaded binary.

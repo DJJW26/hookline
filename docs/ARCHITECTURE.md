@@ -1,12 +1,13 @@
 # How hookline works
 
-This document explains the project's structure, data flow, and the
-decisions behind them — read it before changing anything.
+This document describes the current source checkout. For the compact
+repository map and verification commands, see `AGENTS.md` at the
+repository root.
 
 ## The one rule
 
 The CLI wires the listener, store, and UI together. `internal/ui` uses
-`style`, `delivery`, `replay`, and `sign`; the listener, store, and replay
+`style`, `delivery`, `replay`, `sign`, and `fixture`. The listener, store, and replay
 packages share the `delivery.Delivery` record. Replay calls `sign` when a
 provider is configured. The core packages depend on the Go standard
 library and each other, so they can be tested without a terminal.
@@ -20,9 +21,10 @@ library and each other, so they can be tested without a terminal.
 | `internal/store` | JSONL persistence | Flushes appended lines, skips torn records on load, caps saved bodies at 2 MiB, and rotates the active log. |
 | `internal/replay` | Resend + cURL export | Both paths filter transport-owned and connection-specific headers. Direct replay does not follow redirects and reads up to 16 KiB of the target response. |
 | `internal/sign` | Recompute replay signatures | Provider implementations sign the outgoing body and return the headers replay replaces. |
-| `internal/style` | Every color, border, glyph | Theme registry (`dark`/`light`/`mono`) + `Styles` sheet; UI never builds a raw style; wrapping is wordwrap followed by a hard wrap (`Styles.Wrap`), so unbreakable tokens can never overflow a frame |
+| `internal/fixture` | Versioned regression fixtures | Builds a draft from a complete text capture, keeps selected metadata headers, and validates fixture files independently of history. |
+| `internal/style` | Theme roles, borders, glyphs, and highlighting | Theme registry (`dark`/`light`/`mono`) and `Styles` sheet. Wrapping combines word wrap and hard wrap. |
 | `internal/ui` | The Bubble Tea app | Elm-architecture model; owns layout, keys, modes |
-| `cmd/hookline` | Wiring | Validate flags → bind port → prepare history and config → start serving and run the TUI |
+| `cmd/hookline` | CLI entry points | Normal startup validates flags, binds the port, opens history and config, and starts capture. `fixture replay` runs without the TUI or history store. |
 
 ## Data flow of one webhook
 
@@ -35,37 +37,40 @@ library and each other, so they can be tested without a terminal.
    outcome into a 1024-slot channel without blocking for the UI. The HTTP
    status acknowledges receipt. The status bar counts failed saves
    separately from live updates dropped when the channel is full.
-4. The UI's `waitForDelivery` command — re-armed after each capture event —
-   returns a `CaptureEvent`. `Update` prepends the capture to the model
-   (newest first), marks it unread or unsaved, and re-arms the pump. A
-   successful history clear advances the capture generation, so older
-   events still queued for the UI do not restore cleared deliveries.
+4. The UI's `waitForDelivery` command waits for the first event and drains
+   up to 32 captures into an ordered batch. `Update` prepends the captures
+   to keep the newest first, tracks unread and unsaved deliveries, and re-arms the
+   pump. A successful history clear advances the capture generation. The
+   UI applies that generation once, even when its first capture arrives
+   before the clear result, and ignores older queued captures.
 5. `View` renders the frame. Detail content is cached by delivery, tab,
    width, and replay state. The JSON Body preview is capped at 100 KiB and
    uses compact JSON when indentation would exceed the cap. The binary
-   Body preview displays up to 4 KiB.
+   Body preview displays up to 4 KiB. Larger Body and Raw previews use
+   a single background worker and discard results for stale preview keys
+   or themes.
 
 ## The UI model
 
 `internal/ui` is one Bubble Tea model (`Model` in `app.go`) plus small
-sub-models. Bubble Tea serializes messages through `Update`. `View` renders
-the model and updates its render caches and scroll bounds.
+sub-models. Bubble Tea serializes messages through `Update`. Replay,
+history clearing, target persistence, and fixture saves return their
+results to the model as messages from commands.
 
-- **Modes** (`msg.go`): `normal`, `search`, `target`, `diff`, `confirm`,
-  `replay confirm`, `help`. Input modes handle their own keys.
-- **Focus** travels between two panes (`list`, `detail`) with `tab`;
-  the focused pane's border brightens (the Crush idiom) and the status
-  line's hints change to match.
+- **Workspace** pairs a delivery stream with an inspector. Search, target
+  editing, help, settings, and confirmations use one active overlay.
+  Edited drafts remain available in the inspector while other actions
+  take focus.
+- **Focus** travels between the delivery stream and inspector with Tab.
+  Keys `1` to `4` directly open Body, Headers, Raw, and Response.
 - **Live history limits** (`app.go`). The UI retains up to 2,048 deliveries
   and 256 MiB of request bodies. Older deliveries remain in JSONL history.
 - **Selection is by delivery ID, not index** (`list.go`): a burst of new
   deliveries shifts every index, but never yanks the selection.
-- **Layout** (`view.go`): four bands — header (wordmark left, listener
-  state right), pane area (side-by-side ≥ 96 columns, stacked below),
-  input row (reserved even when hidden, so opening a prompt never jumps
-  the frame), status line (hints or a 4-second toast). Two invariants
-  hold at every size and are enforced by tests: every line fits the
-  terminal width, and the frame is exactly the terminal height.
+- **Layout** (`view.go`) uses a shared pane geometry for rendering and
+  mouse hit testing. At 100 columns and 12 rows it splits horizontally.
+  At narrower sizes with at least 64 columns and 18 rows, panes stack.
+  Smaller terminals show the focused pane, down to 32 × 8.
 - **Timestamps are date-aware** (`format.go` `dayTime`): today renders
   `15:04:05`, this week `Mon 15:04`, older `Jan 02 15:04` — the row math
   measures the rendered width, since it varies by age.
@@ -75,20 +80,37 @@ the model and updates its render caches and scroll bounds.
   shows the target's actual answer (status, latency, target,
   response-body head) instead of only the auto-response. Replay toasts
   are colored by status class (≥400 bad, ≥300 warn, else good).
-- **Toasts** replace the status hints and clear via `tea.Tick`.
-- **Mouse**: wheel scrolls the focused pane; a click maps a screen row
-  back to a delivery via the same layout math the renderer uses.
+- **Footer** separates activity and notices from contextual key hints.
+  The activity spinner and scroll marker advance at up to 12 ticks per
+  second while active. Reduced motion shows static indicators.
+- **Mouse** moves through the pane under the pointer. In the inline
+  editor, the wheel moves the caret and the viewport follows. Click
+  targets use the same geometry as rendering.
 
 ### The edit-and-resend loop
 
-`e` writes the body to a temp file and suspends the TUI with
-`tea.ExecProcess` while the first available editor runs from `EDITOR`,
+`e` opens text in a Bubbles textarea. Ctrl+S submits the changed body
+for review. `E` writes the body to a temporary file and suspends the TUI
+with `tea.Exec` while the first available editor runs from `EDITOR`,
 `VISUAL`, or the platform default (`notepad` on Windows, `vi` elsewhere).
 The edited file comes back as an `editorDoneMsg`; if it
-differs, the app enters `diff` mode — a theme-colored LCS line diff —
-where `s` prepares the replay and `esc` discards. Non-loopback sends
-require uppercase `Y`. A transport error returns to the draft for retry.
+differs, the app opens a colored line diff in the inspector. Press `s`
+to prepare a send or Esc to return to inspection with the draft intact.
+Press `d` to return to review or `D`, then `y` to discard it. In
+Diff Review, `e` and `E` reopen the draft and `r` and `R` are blocked.
+Cancelling keeps the previous draft. The latest revision is always
+compared with the captured body. Non-loopback sends
+require uppercase `Y`. A transport error keeps the draft available for retry.
 The original delivery's Response tab shows the latest replay result.
+
+### Runtime settings
+
+The settings overlay shows the active target, palette, capture status,
+signer, and motion preference. Only the replay target is written to
+`config.json`. The listener loads the status once at the start of each
+request and uses that same value for its response and capture record.
+Replay commands take a snapshot of their target and signer. A target,
+provider, or secret change invalidates an unconfirmed remote send.
 
 ## The theme system
 
@@ -100,23 +122,21 @@ the UI receives the sheet and never touches raw colors. Adding a theme =
 registering one struct; future config-file themes plug into the same
 `Register` call.
 
-Palette lineage: the default dark theme (**Dusk**) borrows Crush's
-Charmtone Pantera purple (`#6B50FF` family) and its calm text ladder
-(`#ECEBF0/#858392/#605F6B`); Claude Code contributes the restraint —
-muted status line, minimal chrome, one accent used sparingly.
-Unlike Crush, hookline never paints its own background: panels sit
-directly on the user's terminal canvas, so your terminal theme, opacity
-and wallpaper show through.
+Auto uses Lip Gloss adaptive color pairs. Explicit Dark and Light use
+fixed palettes, and Mono uses emphasis and textual cues for selection,
+read state, and response status. A palette preview refreshes rendered
+content while preserving the selected delivery and scroll position.
 
 ## Terminal blending
 
 hookline deliberately uses the terminal's own customization surfaces
 instead of fighting them:
 
-- **Transparent backgrounds** everywhere; only selected rows get a
-  subtle surface tint.
-- **Dark/light auto-detection** (`--theme auto`) queries the terminal
-  background and picks Dusk or Linen.
+- **Canvas and panel surfaces** apply the active palette across the frame,
+  including blank cells. Nested styled text restores the enclosing
+  background after terminal style resets.
+- **Dark/light auto-detection** (`--theme auto`) follows the renderer's
+  terminal background detection.
 - **Color degradation** through Lip Gloss/termenv: truecolor → 256 →
   16 → mono, with `NO_COLOR` and `CLICOLOR_FORCE` respected. The
   `mono` theme degrades to weight-only hierarchy for minimal terminals.
@@ -126,8 +146,8 @@ instead of fighting them:
 - **OSC 0/2 window title** set on start (`hookline — 127.0.0.1:4040`).
 - **Alternate screen and mouse cell-motion** use terminal escape sequences.
   The interface uses standard UTF-8 glyphs (◆ ⏺ • · …).
-- **Responsive layout** on `SIGWINCH`/resize: panes split at ≥ 96
-  columns and stack below; the frame invariants hold at 80×24.
+- **Responsive layout** recomputes pane geometry on Bubble Tea window-size
+  messages. The frame fits the reported width and height.
 
 ## Persistence format
 
@@ -148,6 +168,14 @@ rotations in the same second. Up to five generated backups are retained.
 The optional `truncated` flag marks partial bodies, and `force_query`
 preserves a bare query delimiter. The replay target, when set, is stored
 separately in `config.json` and can be cleared from the target prompt.
+
+Version 1 fixture files use an independent JSON object with `version`,
+`method`, `path`, and a required string `body`. Optional fields preserve
+the raw query, a bare query delimiter, and selected headers. The decoder
+rejects a missing or null body. An empty string explicitly encodes zero
+body bytes. Saving creates a new file after review and preserves existing
+files. See the [fixture recipe](RECIPES.md#webhook-regression-fixtures)
+for the loopback replay command.
 
 ## Testing strategy
 
@@ -181,5 +209,6 @@ separately in `config.json` and can be cleared from the target prompt.
 ## Scope
 
 The UI uses Bubble Tea v1, with program setup in the CLI. Hookline starts
-one listener per process. Plans for headless fixture replay and live
-forwarding depend on the pilot. [Workplan](WORKPLAN.md)
+one listener per process. The fixture replay command supports local
+regression tests. Plans for live forwarding depend on the pilot.
+[Workplan](WORKPLAN.md)

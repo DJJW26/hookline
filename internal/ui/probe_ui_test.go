@@ -187,7 +187,7 @@ func longBodyDelivery(path string, n int) delivery.Delivery {
 	return d
 }
 
-func TestProbeDetailScrollStaleAcrossSelection(t *testing.T) {
+func TestProbeDetailScrollResetsOnSelection(t *testing.T) {
 	long := longBodyDelivery("/long", 120)
 	short := testDelivery("GET", "/short", `{}`)
 	m := newTestApp(t, []delivery.Delivery{short, long}) // items: long, short
@@ -200,33 +200,29 @@ func TestProbeDetailScrollStaleAcrossSelection(t *testing.T) {
 	}
 	sendKey(t, m, "tab") // back to list
 	sendKey(t, m, "j")   // move selection to the short delivery
-	// ROUGH(documented F6): switching selection does not reset detail.scroll;
-	// the stale offset survives until the next View clamps it.
-	if m.detail.scroll == 0 {
-		t.Error("detail scroll was reset on selection change (expected stale offset)")
-	}
-	view := m.View() // clamp happens inside detail.View
 	if m.detail.scroll != 0 {
-		t.Errorf("View should clamp stale scroll to 0 for short body, got %d", m.detail.scroll)
+		t.Errorf("selection should reset detail scroll immediately, got %d", m.detail.scroll)
 	}
+	view := m.View()
 	if !strings.Contains(view, "/short") && !strings.Contains(view, "{}") {
 		t.Error("detail should render the short delivery after clamp")
 	}
 }
 
-func TestProbeDetailScrollClampedByView(t *testing.T) {
+func TestProbeDetailScrollClampedBeforeView(t *testing.T) {
 	long := longBodyDelivery("/long", 120)
 	m := newTestApp(t, []delivery.Delivery{long})
 	sendKey(t, m, "tab")
 	for i := 0; i < 200; i++ {
-		sendKey(t, m, "j") // scroll grows without bound pre-render
+		sendKey(t, m, "j")
 	}
-	if m.detail.scroll != 200 {
-		t.Fatalf("pre-render scroll = %d, want 200 (no clamp before View)", m.detail.scroll)
+	want := m.detail.scrollMax()
+	if want <= 0 || m.detail.scroll != want {
+		t.Fatalf("scroll before rendering = %d, want bottom offset %d", m.detail.scroll, want)
 	}
 	m.View()
-	if m.detail.scroll <= 0 || m.detail.scroll > 130 {
-		t.Errorf("post-View scroll = %d, want clamped into (0,130]", m.detail.scroll)
+	if m.detail.scroll != want {
+		t.Fatalf("render altered the inspector scroll position: %d", m.detail.scroll)
 	}
 }
 
@@ -296,9 +292,13 @@ func TestProbeSelectionIntegrityAfter500Burst(t *testing.T) {
 	if len(m.list.unread) != 500 {
 		t.Errorf("unread map size = %d, want 500 (initial seed is never unread)", len(m.list.unread))
 	}
+	if view := listPaneView(m, m.View()); !strings.Contains(view, "/seed") {
+		t.Fatal("selected delivery should remain visible during the burst")
+	}
+	sendKey(t, m, "g")
 	view := m.View()
-	if !strings.Contains(view, "/burst/499") {
-		t.Error("newest burst delivery not rendered")
+	if !strings.Contains(listPaneView(m, view), "/burst/499") {
+		t.Error("jump to the top should reveal the newest delivery")
 	}
 	assertFrameFits(t, view, m.width, m.height)
 }
@@ -570,19 +570,19 @@ func TestProbeWheelListEdgesAndSelectionPull(t *testing.T) {
 		initial = append(initial, testDelivery("POST", fmt.Sprintf("/i/%02d", i), `{}`))
 	}
 	m := newTestApp(t, initial) // items newest-first: /i/29 .. /i/00
-	sendKey(t, m, "G")          // bottom: offset 30-24=6, selection idx 29
-	if m.list.offset != 6 {
-		t.Fatalf("offset after G = %d, want 6", m.list.offset)
+	sendKey(t, m, "G")
+	bottomOffset := len(initial) - m.listContentH()
+	if m.list.offset != bottomOffset {
+		t.Fatalf("offset after G = %d, want %d", m.list.offset, bottomOffset)
 	}
 	probeWheel(t, m, false, 5, 10) // wheel down at the bottom
-	if m.list.offset != 6 {
-		t.Errorf("wheel down at bottom moved offset to %d, want clamp at 6", m.list.offset)
+	if m.list.offset != bottomOffset {
+		t.Errorf("wheel down at bottom moved offset to %d, want %d", m.list.offset, bottomOffset)
 	}
-	// Wheel up: offset 5, selection (idx 29) falls out of view and is pulled
-	// to the bottom edge of the window (idx 5+24-1 = 28).
+	// Wheel up pulls the last selection to the visible bottom edge.
 	probeWheel(t, m, true, 5, 10)
-	if m.list.offset != 5 {
-		t.Fatalf("offset after wheel up = %d, want 5", m.list.offset)
+	if m.list.offset != bottomOffset-1 {
+		t.Fatalf("offset after wheel up = %d, want %d", m.list.offset, bottomOffset-1)
 	}
 	vis := m.visible()
 	if m.list.selectedID != vis[28].ID {
@@ -597,37 +597,46 @@ func TestProbeWheelListEdgesAndSelectionPull(t *testing.T) {
 	}
 }
 
+func TestProbeTinyWorkspaceWheelKeepsSelection(t *testing.T) {
+	d := testDelivery("GET", "/tiny", "{}")
+	m := newTestApp(t, []delivery.Delivery{d})
+	probeResize(t, m, 2, 1)
+	probeWheel(t, m, false, 0, 0)
+	if m.list.selectedID != d.ID {
+		t.Fatal("scrolling a hidden list changed the selected delivery")
+	}
+	assertFrameFits(t, m.View(), 2, 1)
+}
+
 func TestProbeClickBoundaryRows(t *testing.T) {
 	var initial []delivery.Delivery
 	for i := 0; i < 30; i++ {
 		initial = append(initial, testDelivery("POST", fmt.Sprintf("/i/%02d", i), `{}`))
 	}
-	m := newTestApp(t, initial) // 120x30 split, contentH 24, rows y in [3,27)
+	m := newTestApp(t, initial)
 	vis := m.visible()
-
-	probeClick(t, m, 5, 2) // panel title row: ignored
-	if m.list.selectedID != vis[0].ID {
-		t.Error("click on title row should be ignored")
-	}
-	probeClick(t, m, 5, 3) // first row
-	sendKey(t, m, "j")     // move to vis[1] so ignores are observable
+	const listTop, firstRow, bottomBorder = 3, 6, 27
+	sendKey(t, m, "j")
 	if m.list.selectedID != vis[1].ID {
 		t.Fatal("j should move to second row")
 	}
-	probeClick(t, m, 5, 2) // title row again, selection must stay
-	if m.list.selectedID != vis[1].ID {
-		t.Error("click on title row moved selection")
+	for y := listTop; y < firstRow; y++ {
+		probeClick(t, m, 5, y)
+		if m.list.selectedID != vis[1].ID {
+			t.Fatalf("click on list chrome at y=%d moved selection", y)
+		}
 	}
-	probeClick(t, m, 5, 26) // last content row -> vis[23]
-	if m.list.selectedID != vis[23].ID {
-		t.Errorf("click on last row = idx?, want vis[23] (%s)", vis[23].Path)
+	last := vis[bottomBorder-firstRow-1]
+	probeClick(t, m, 5, bottomBorder-1)
+	if m.list.selectedID != last.ID {
+		t.Errorf("click on last row should select %s", last.Path)
 	}
-	probeClick(t, m, 5, 27) // bottom border row: ignored
-	if m.list.selectedID != vis[23].ID {
+	probeClick(t, m, 5, bottomBorder)
+	if m.list.selectedID != last.ID {
 		t.Error("click on bottom border moved selection")
 	}
-	probeClick(t, m, 5, 28) // below the list panel entirely
-	if m.list.selectedID != vis[23].ID {
+	probeClick(t, m, 5, bottomBorder+1)
+	if m.list.selectedID != last.ID {
 		t.Error("click below panel moved selection")
 	}
 }
@@ -637,20 +646,16 @@ func TestProbeClickSplitPaneBoundaries(t *testing.T) {
 	for i := 0; i < 10; i++ {
 		initial = append(initial, testDelivery("POST", fmt.Sprintf("/i/%d", i), `{}`))
 	}
-	m := newTestApp(t, initial) // split at 120; listWidth = 48
+	m := newTestApp(t, initial)
 	vis := m.visible()
-	sendKey(t, m, "j")      // vis[1]
-	probeClick(t, m, 60, 4) // detail pane: ignored
+	sendKey(t, m, "j")
+	probeClick(t, m, 60, 6) // inspector click preserves list selection
 	if m.list.selectedID != vis[1].ID {
 		t.Error("click in detail pane moved list selection")
 	}
-	probeClick(t, m, 48, 4) // gap column right of the list pane
-	// ROUGH(documented F10): the split guard is `x > listWidth`, so the gap
-	// column (and the list border column) still select rows.
-	if m.list.selectedID == vis[1].ID {
-		t.Log("gap-column click ignored")
-	} else {
-		t.Logf("BUG(documented F10): gap-column click at x=%d selected %s", m.listWidth(), m.list.selectedID)
+	probeClick(t, m, 43, 6) // gap column right of the list pane
+	if m.list.selectedID != vis[1].ID {
+		t.Fatal("click in the gutter moved list selection")
 	}
 }
 
@@ -677,25 +682,23 @@ func TestProbeStackedMouseAt80x24(t *testing.T) {
 		initial = append(initial, testDelivery("POST", fmt.Sprintf("/i/%d", i), `{}`))
 	}
 	m := newTestApp(t, initial)
-	probeResize(t, m, 80, 24) // stacked: stackedListH 8, contentH 5, rows y in [3,8)
+	probeResize(t, m, 80, 24)
 	vis := m.visible()
-	sendKey(t, m, "G")     // selection last, offset 3
-	probeClick(t, m, 5, 7) // last stacked list row -> vis[7]
+	sendKey(t, m, "G")     // selection last, offset 4
+	probeClick(t, m, 5, 8) // last stacked list row
 	if m.list.selectedID != vis[7].ID {
-		t.Fatalf("click y=7 selected wrong row (want /i/0)")
+		t.Fatal("click on last stacked list row should select /i/0")
 	}
-	sendKey(t, m, "j") // stay; move selection up for contrast
 	sendKey(t, m, "k")
-	m.list.selectedID = vis[3].ID
-	probeClick(t, m, 5, 8)  // blank separator line between panes
-	probeClick(t, m, 5, 10) // detail pane rows
+	probeClick(t, m, 5, 9)  // bottom border
+	probeClick(t, m, 5, 10) // blank separator line between panes
 	probeClick(t, m, 5, 15)
-	if m.list.selectedID != vis[3].ID {
+	if m.list.selectedID != vis[6].ID {
 		t.Error("click on separator/detail rows moved the list selection")
 	}
-	probeClick(t, m, 5, 4) // real list row -> vis[offset+1] = vis[4]
+	probeClick(t, m, 5, 5) // first list row -> vis[offset] = vis[4]
 	if m.list.selectedID != vis[4].ID {
-		t.Errorf("click y=4 should select vis[4], got %s", m.list.selectedID)
+		t.Errorf("click on first row should select vis[4], got %s", m.list.selectedID)
 	}
 }
 
@@ -713,8 +716,8 @@ func TestProbeInputMultibyteRunes(t *testing.T) {
 	for i := 0; i < 3; i++ {
 		in.Update(tea.KeyMsg{Type: tea.KeyLeft})
 	}
-	if in.cursor != 4 { // after "héllo " -> before 'l','l','o'... cursor at rune 4
-		t.Logf("cursor after 3x left = %d", in.cursor)
+	if in.field.Position() != 4 {
+		t.Fatalf("cursor after 3x left = %d, want 4", in.field.Position())
 	}
 	in.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("X")})
 	if in.Value() != "hélloX 中" && in.Value() != "héllo X中" && in.Value() != "héllXo 中" {
@@ -723,8 +726,8 @@ func TestProbeInputMultibyteRunes(t *testing.T) {
 	// Paste-like multi-rune single message.
 	in2 := newInput("t", "")
 	in2.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("中文abc")})
-	if in2.Value() != "中文abc" || in2.cursor != 5 {
-		t.Errorf("paste value=%q cursor=%d, want 中文abc/5", in2.Value(), in2.cursor)
+	if in2.Value() != "中文abc" || in2.field.Position() != 5 {
+		t.Errorf("paste value=%q cursor=%d, want 中文abc/5", in2.Value(), in2.field.Position())
 	}
 }
 
@@ -732,8 +735,8 @@ func TestProbeInputBackspaceAtZero(t *testing.T) {
 	in := newInput("find", "ab")
 	in.Update(tea.KeyMsg{Type: tea.KeyHome}) // cursor 0
 	in.Update(tea.KeyMsg{Type: tea.KeyBackspace})
-	if in.Value() != "ab" || in.cursor != 0 {
-		t.Errorf("backspace at 0 changed state: %q cursor=%d", in.Value(), in.cursor)
+	if in.Value() != "ab" || in.field.Position() != 0 {
+		t.Errorf("backspace at 0 changed state: %q cursor=%d", in.Value(), in.field.Position())
 	}
 	in.Update(tea.KeyMsg{Type: tea.KeyDelete}) // deletes forward at 0
 	if in.Value() != "b" {
@@ -783,15 +786,7 @@ func listPaneView(m *Model, view string) string {
 }
 
 func TestProbePathTruncationBoundary(t *testing.T) {
-	// Derive the budget from the same math the renderer uses (the time
-	// column width varies with the day): inner 46 - fixed columns - meta.
-	// TruncateEnd counts its ellipsis within the width, so the longest URL
-	// still rendered whole is one column under the renderer's pathBudget.
-	d := testDelivery("POST", "/p", `{}`)
-	meta := humanSize(d.Size()) + " " + kindLabel(d)
-	pathBudget := 46 - (3 + len([]rune(dayTime(d.TS))) + 1 + 6 + 1 + 1 + lipgloss.Width(meta) + 1)
-	budget := pathBudget - 1
-	t.Logf("path budget: renderer=%d, last untruncated URL width=%d", pathBudget, budget)
+	const budget = 15 // inner 41 cells, less 9 time, 6 replay, 11 method/selection
 
 	exact := "/" + strings.Repeat("a", budget-1) // URL width == budget
 	m := newTestApp(t, []delivery.Delivery{testDelivery("POST", exact, `{}`)})
@@ -892,8 +887,8 @@ func TestProbeDiffViewUnwrappedLinesOverflow(t *testing.T) {
 	assertFrameFits(t, m.View(), 40, 10)
 	// esc still exits diff mode.
 	sendKey(t, m, "esc")
-	if m.mode != modeNormal || m.pending != nil {
-		t.Error("esc should discard the pending edit at any size")
+	if m.mode != modeNormal || m.pending == nil {
+		t.Error("esc should leave review and retain the draft at any size")
 	}
 }
 
@@ -994,8 +989,8 @@ func TestProbeClearThenBurstRebuildsCaches(t *testing.T) {
 	if !strings.Contains(m.View(), "/n/19") {
 		t.Error("post-clear burst not rendered")
 	}
-	if m.list.selectedID != m.items[0].ID {
-		t.Error("selection not re-established after clear + burst")
+	if m.list.selectedID != m.items[len(m.items)-1].ID {
+		t.Error("selection should remain on the first visible capture after clear")
 	}
 }
 

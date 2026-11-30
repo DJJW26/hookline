@@ -1,0 +1,10 @@
+{
+  "version": 1,
+  "method": "POST",
+  "path": "/webhooks/razorpay",
+  "headers": {
+    "Content-Type": ["application/json"],
+    "X-Razorpay-Event-Id": ["evt_hookline_test_capture"]
+  },
+  "body": "{\"event\":\"payment.captured\",\"payload\":{\"payment\":{\"entity\":{\"id\":\"pay_hookline_test\",\"order_id\":\"order_hookline_test\",\"amount\":12500,\"currency\":\"INR\",\"status\":\"captured\"}}}}"
+}

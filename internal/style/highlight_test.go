@@ -178,3 +178,31 @@ func TestWrapBreaksUnbreakableRuns(t *testing.T) {
 		}
 	}
 }
+
+func TestWrappedStyledGraphemesRenderIndependently(t *testing.T) {
+	forceTrueColor(t)
+	s := New(mustLookup(t, "dark"))
+	const cluster = "👩‍💻"
+	body := strings.Repeat(cluster, 5)
+	lines := strings.Split(s.Plain([]byte(body), 4), "\n")
+	if len(lines) != 3 {
+		t.Fatalf("wrapped body has %d rows, want 3", len(lines))
+	}
+	var text strings.Builder
+	for i, row := range lines {
+		wantWidth := 4
+		if i == 2 {
+			wantWidth = 2
+		}
+		if got := lipgloss.Width(row); got != wantWidth {
+			t.Fatalf("row %d width = %d, want %d", i, got, wantWidth)
+		}
+		if !strings.HasPrefix(row, "\x1b[") || !strings.HasSuffix(row, "\x1b[m") && !strings.HasSuffix(row, "\x1b[0m") {
+			t.Fatalf("row %d does not open and close its own style: %q", i, row)
+		}
+		text.WriteString(stripANSI(row))
+	}
+	if text.String() != body {
+		t.Fatalf("wrapped graphemes changed: %q", text.String())
+	}
+}

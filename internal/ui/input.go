@@ -3,113 +3,70 @@ package ui
 import (
 	"strings"
 
-	"github.com/charmbracelet/bubbletea"
+	"github.com/charmbracelet/bubbles/cursor"
+	"github.com/charmbracelet/bubbles/textinput"
+	tea "github.com/charmbracelet/bubbletea"
+	"github.com/charmbracelet/lipgloss"
 
 	"github.com/DJJW26/hookline/internal/style"
 )
 
-// inputModel is a minimal single-line text input. It exists so the project
-// carries no widget-library dependency for two prompts; it renders with the
-// same theme styles as everything else.
 type inputModel struct {
-	label  string // prompt label, e.g. "find"
-	value  string
-	cursor int // rune offset into value
-	width  int
+	label string
+	width int
+	field textinput.Model
 }
 
 func newInput(label, initial string) inputModel {
-	return inputModel{label: label, value: initial, cursor: len([]rune(initial))}
+	field := textinput.New()
+	field.Prompt = ""
+	field.Cursor.SetMode(cursor.CursorStatic)
+	field.KeyMap.Paste.SetEnabled(false)
+	field.SetValue(initial)
+	field.CursorEnd()
+	field.Focus()
+	return inputModel{label: label, field: field}
 }
 
-// Update consumes a key. It reports submit=true when Enter was pressed,
-// cancel=true for Esc.
-func (in *inputModel) Update(msg tea.Msg) (submit, cancel bool) {
-	key, ok := msg.(tea.KeyMsg)
-	if !ok {
-		return false, false
-	}
-	runes := []rune(in.value)
-	switch key.Type {
-	case tea.KeyEnter:
+func (in *inputModel) Update(key tea.KeyMsg) (submit, cancel bool) {
+	switch key.String() {
+	case "enter":
 		return true, false
-	case tea.KeyEsc:
+	case "esc":
 		return false, true
-	case tea.KeyBackspace:
-		if in.cursor > 0 {
-			runes = append(runes[:in.cursor-1], runes[in.cursor:]...)
-			in.cursor--
-		}
-	case tea.KeyDelete:
-		if in.cursor < len(runes) {
-			runes = append(runes[:in.cursor], runes[in.cursor+1:]...)
-		}
-	case tea.KeyLeft:
-		if in.cursor > 0 {
-			in.cursor--
-		}
-	case tea.KeyRight:
-		if in.cursor < len(runes) {
-			in.cursor++
-		}
-	case tea.KeyHome, tea.KeyCtrlA:
-		in.cursor = 0
-	case tea.KeyEnd, tea.KeyCtrlE:
-		in.cursor = len(runes)
-	case tea.KeyCtrlU:
-		runes = nil
-		in.cursor = 0
-	case tea.KeyRunes, tea.KeySpace:
-		r := key.Runes
-		if key.Type == tea.KeySpace {
-			r = []rune{' '}
-		}
-		next := make([]rune, 0, len(runes)+len(r))
-		next = append(next, runes[:in.cursor]...)
-		next = append(next, r...)
-		next = append(next, runes[in.cursor:]...)
-		runes = next
-		in.cursor += len(r)
+	case "ctrl+u":
+		in.field.SetValue("")
 	default:
-		return false, false
+		if key.Type == tea.KeySpace {
+			key = tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{' '}}
+		}
+		in.field, _ = in.field.Update(key)
 	}
-	in.value = string(runes)
 	return false, false
 }
 
-// Value returns the current text.
-func (in inputModel) Value() string { return in.value }
+func (in inputModel) Value() string { return in.field.Value() }
 
-// View renders "label ▸ value▮" with the cursor as a reversed block.
+func (in *inputModel) resize(width int) {
+	if in.width == width {
+		return
+	}
+	in.width = width
+	in.field.Width = max(1, width-lipgloss.Width(in.label)-2)
+	position := in.field.Position()
+	in.field.CursorEnd()
+	in.field.SetCursor(position)
+}
+
 func (in inputModel) View(st style.Styles) string {
-	runes := []rune(in.value)
-	if in.cursor > len(runes) {
-		in.cursor = len(runes)
-	}
-	before := string(runes[:in.cursor])
-	at := " "
-	if in.cursor < len(runes) && runes[in.cursor] != ' ' {
-		at = string(runes[in.cursor])
-	}
-	after := ""
-	if in.cursor < len(runes) {
-		after = string(runes[in.cursor+1:])
-	}
-	line := st.InputLabel.Render(in.label) + " " +
-		st.InputText.Render(before) +
-		st.InputCursor.Render(at) +
-		st.InputText.Render(after)
+	label := st.InputLabel.Render(in.label) + " "
+	in.field.TextStyle = st.InputText
+	in.field.Cursor.Style = st.InputCursor
+	line := label + in.field.View()
 	if in.width > 0 {
 		line = st.TruncateEnd(line, in.width)
 	}
 	return line
 }
 
-// padding produces a blank line of the same height as the input row so the
-// layout does not jump when a prompt opens.
-func blankLine(width int) string {
-	if width <= 0 {
-		return ""
-	}
-	return strings.Repeat(" ", width)
-}
+func blankLine(width int) string { return strings.Repeat(" ", max(0, width)) }

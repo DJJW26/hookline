@@ -48,15 +48,23 @@ func main() {
 }
 
 func run() (runErr error) {
+	if len(os.Args) > 1 && os.Args[1] == "fixture" {
+		return runFixture(os.Args[2:], os.Stdout)
+	}
+	flag.Usage = func() {
+		fmt.Fprintln(flag.CommandLine.Output(), "Usage: hookline [flags] | hookline fixture replay --help")
+		flag.PrintDefaults()
+	}
 	var (
-		port    = flag.Int("port", 4040, "port to listen on")
-		bind    = flag.String("bind", "127.0.0.1", "address to bind")
-		status  = flag.Int("status", 200, "status code the listener replies with")
-		target  = flag.String("target", "", "default replay target, e.g. http://localhost:3000")
-		themeID = flag.String("theme", "auto", "theme: auto, "+strings.Join(style.IDs(), ", "))
-		signP   = flag.String("sign", "", "re-sign replayed bodies for a provider: "+strings.Join(sign.Supported(), ", "))
-		fresh   = flag.Bool("fresh", false, "start with an empty history")
-		showVer = flag.Bool("version", false, "print version and exit")
+		port         = flag.Int("port", 4040, "port to listen on")
+		bind         = flag.String("bind", "127.0.0.1", "address to bind")
+		status       = flag.Int("status", 200, "status code the listener replies with")
+		target       = flag.String("target", "", "default replay target, e.g. http://localhost:3000")
+		themeID      = flag.String("theme", "auto", "theme: auto, "+strings.Join(style.IDs(), ", "))
+		signP        = flag.String("sign", "", "re-sign replayed bodies for a provider: "+strings.Join(sign.Supported(), ", "))
+		fresh        = flag.Bool("fresh", false, "start with an empty history")
+		showVer      = flag.Bool("version", false, "print version and exit")
+		reduceMotion = flag.Bool("reduce-motion", false, "use static activity indicators")
 	)
 	flag.Parse()
 
@@ -80,6 +88,13 @@ func run() (runErr error) {
 	theme, err := style.Detect(*themeID)
 	if err != nil {
 		return fmt.Errorf("%w (available: %s)", err, strings.Join(style.IDs(), ", "))
+	}
+	autoTheme := theme
+	if *themeID != "" && *themeID != "auto" {
+		autoTheme, err = style.Detect("auto")
+		if err != nil {
+			return err
+		}
 	}
 
 	dataDir, err := resolveDataDir()
@@ -168,6 +183,12 @@ func run() (runErr error) {
 		},
 		SignProvider: *signP,
 		SignSecret:   signSecret,
+		ReduceMotion: *reduceMotion,
+		Runtime: ui.RuntimeSettings{
+			Theme: *themeID, AutoTheme: autoTheme,
+			Bind: ln.BindAddress(), Port: ln.Port(), Status: ln.Status(),
+			SetStatus: ln.SetStatus,
+		},
 	}, style.New(theme), theme)
 
 	// Bubble Tea installs its own SIGINT/SIGTERM handlers that restore the

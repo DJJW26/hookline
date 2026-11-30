@@ -65,7 +65,11 @@ func TestEditedReplayCanBeRetriedAfterNetworkError(t *testing.T) {
 	}
 	m.Update(editorDoneMsg{d: d, body: []byte("edited")})
 	cmd := sendKey(t, m, "s")
-	if cmd == nil || sendKey(t, m, "r") != nil {
+	if cmd == nil {
+		t.Fatal("expected an edited send")
+	}
+	dup := sendKey(t, m, "r")
+	if dup == nil || m.toast == nil || !strings.Contains(m.toast.text, "already in flight") {
 		t.Fatal("edited replay should schedule exactly one send at a time")
 	}
 	m.Update(cmd())

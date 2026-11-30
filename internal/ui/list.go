@@ -41,20 +41,16 @@ func (l *listModel) markUnread(id string) { l.unread[id] = true }
 // evicted so the map never outlives its row.
 func (l *listModel) forget(id string) { delete(l.unread, id) }
 
-// selectedIndex resolves the selectedID against the visible items, falling
-// back to the newest row and clearing its unread flag.
+// selectedIndex resolves the selection without changing navigation state.
 func (l *listModel) selectedIndex(items []*delivery.Delivery) int {
 	if len(items) == 0 {
 		return -1
 	}
 	for i, d := range items {
 		if d.ID == l.selectedID {
-			delete(l.unread, d.ID)
 			return i
 		}
 	}
-	l.selectedID = items[0].ID
-	delete(l.unread, items[0].ID)
 	return 0
 }
 
@@ -115,6 +111,9 @@ func (l *listModel) scrollTo(idx, total, contentH int) {
 // edge, mirroring how scroll views behave elsewhere.
 func (l *listModel) wheel(items []*delivery.Delivery, up bool, contentH int) {
 	total := len(items)
+	if contentH <= 0 || total == 0 {
+		return
+	}
 	maxOff := total - contentH
 	if maxOff < 0 {
 		maxOff = 0
@@ -142,7 +141,14 @@ func (l *listModel) wheel(items []*delivery.Delivery, up bool, contentH int) {
 	}
 }
 
-// View renders the whole list panel: border, title row and rows.
+func listChrome(height int) int {
+	if height >= 8 {
+		return 4 // borders, title, column labels
+	}
+	return 3 // compact panels prioritize visible deliveries
+}
+
+// View renders only deliveries in the visible list window.
 func (l *listModel) View(st style.Styles, s listState, w, h int, focused bool) string {
 	if w < 8 || h < 4 {
 		return st.Panel.Render("")
@@ -153,45 +159,30 @@ func (l *listModel) View(st style.Styles, s listState, w, h int, focused bool) s
 	}
 
 	inner := w - 2 // rounded border sides
-	titleLine := paneTitle(st, " deliveries", listNote(s), inner)
+	rows := []string{paneTitle(st, st.PanelTitle.Render(" DELIVERIES"), st.PanelNote.Render(listNote(s)), inner)}
+	if listChrome(h) == 4 {
+		rows = append(rows, listHeaders(st, inner))
+	}
 
-	contentH := h - 3 // borders + title row
-	var rows []string
+	contentH := h - listChrome(h)
 	if len(s.items) == 0 {
-		rows = emptyList(st, s, inner)
+		rows = append(rows, emptyList(st, s, inner)...)
 	} else {
-		sel := l.selectedIndex(s.items) // normalise selection / clear unread
-		// Filtering can shrink the list below the scroll offset; clamp
-		// here so the pane never renders blank.
-		if maxOff := max(0, len(s.items)-contentH); l.offset > maxOff {
-			l.offset = maxOff
-		}
-		end := min(l.offset+contentH, len(s.items))
-		for i := l.offset; i < end; i++ {
+		sel := l.selectedIndex(s.items)
+		offset := min(l.offset, max(0, len(s.items)-contentH))
+		end := min(offset+contentH, len(s.items))
+		for i := offset; i < end; i++ {
 			d := s.items[i]
 			rows = append(rows, renderRow(st, d, i == sel, focused, l.unread[d.ID], s.unsaved[d.ID], s.replays[d.ID], inner))
 		}
 	}
-	body := strings.Join(rows, "\n")
-	content := lipgloss.JoinVertical(lipgloss.Left, titleLine, body)
-
-	// Content is exactly h-2 rows: pad when short, trim when long (the
-	// empty state or a dense burst must never grow the panel past its
-	// allotted block — scrolling handles overflow).
-	lines := strings.Split(content, "\n")
-	for len(lines) < h-2 {
-		lines = append(lines, blankLine(inner))
-	}
-	if len(lines) > h-2 {
-		lines = lines[:h-2]
-	}
-	return panel.Render(strings.Join(lines, "\n"))
+	return renderPanelRows(st, panel, rows, inner, h-2)
 }
 
 func listNote(s listState) string {
 	parts := []string{fmt.Sprintf("%d", s.total)}
 	if s.filter != "" {
-		parts = append(parts, s.filter)
+		parts = append(parts, style.EscapeInline(s.filter))
 	}
 	return strings.Join(parts, " · ")
 }
@@ -199,18 +190,45 @@ func listNote(s listState) string {
 func renderRow(st style.Styles, d *delivery.Delivery, selected, focused, isNew, unsaved bool, replayStatus int, width int) string {
 	row := renderRowContent(st, d, isNew, unsaved, replayStatus, width)
 	if selected {
-		if focused {
-			row = st.RowSelectedLive.Render(row)
-		} else {
-			row = st.RowSelected.Render(row)
-		}
+		row = ">" + strings.TrimPrefix(row, " ")
+		row = st.FillSelection(row, focused)
 	}
 	// Ultra-narrow panes: the fixed columns alone may exceed the width;
 	// cut the row rather than the frame.
 	return st.TruncateEnd(row, width)
 }
 
+type deliveryColumns struct{ time, route, replay int }
+
+func columnsFor(width int) deliveryColumns {
+	c := deliveryColumns{replay: 6}
+	if width >= 39 {
+		c.time = 9 // eight cells for local time or age, plus a separator
+	}
+	c.route = max(0, width-c.time-c.replay-11)
+	return c
+}
+
+func listHeaders(st style.Styles, width int) string {
+	c := columnsFor(width)
+	line := "   "
+	if c.time > 0 {
+		line += "TIME     "
+	}
+	line += "METHOD  " + padCell(st, "PATH", c.route) + "REPLAY"
+	return st.RowDim.Render(line)
+}
+
+func padCell(st style.Styles, content string, width int) string {
+	if width <= 0 {
+		return ""
+	}
+	content = st.TruncateEnd(content, width)
+	return content + strings.Repeat(" ", max(0, width-lipgloss.Width(content)))
+}
+
 func renderRowContent(st style.Styles, d *delivery.Delivery, isNew, unsaved bool, replayStatus int, width int) string {
+	c := columnsFor(width)
 	markCol := " "
 	if isNew {
 		markCol = st.Unread.Render(style.GlyphUnread)
@@ -218,34 +236,19 @@ func renderRowContent(st style.Styles, d *delivery.Delivery, isNew, unsaved bool
 	if unsaved {
 		markCol = st.ToastWarn.Render("!")
 	}
-	timeCol := st.RowTime.Render(dayTime(d.TS))
-	method := st.Method(d.Method).Render(methodLabel(d.Method))
-
-	meta := strings.TrimSpace(humanSize(d.Size()) + " " + kindLabel(*d))
+	row := " " + markCol + " "
+	if c.time > 0 {
+		row += st.RowTime.Render(padCell(st, dayTime(d.TS), c.time-1)) + " "
+	}
+	method := padCell(st, style.EscapeInline(d.Method), 6)
+	row += st.Method(d.Method).Render(method) + "  "
+	path := style.EscapeInline(d.URL())
+	row += padCell(st, path, c.route)
+	meta := st.RowDim.Render(" —")
 	if replayStatus != 0 {
-		// The last replay outcome rides along in the meta column, colored
-		// by status class — the "which of these pass?" affordance.
-		meta = fmt.Sprintf("%d %s", replayStatus, meta)
+		meta = st.StatusStyle(replayStatus).Render(fmt.Sprintf("[%d]", replayStatus))
 	}
-	metaCol := st.RowDim.Render(meta)
-	if replayStatus != 0 {
-		metaCol = st.StatusStyle(replayStatus).Render(meta)
-	}
-
-	// Reserve: 3 leading, time, 6 method, three 1-col separators, meta,
-	// 1 trailing — path gets whatever remains (min 4). Time width varies
-	// (today vs older dates), so measure it rather than assume 8.
-	pathBudget := width - (3 + lipgloss.Width(timeCol) + 1 + lipgloss.Width(method) + 1 + 1 + lipgloss.Width(metaCol) + 1)
-	if pathBudget < 4 {
-		pathBudget = 4
-	}
-	pathCol := st.TruncateEnd(d.URL(), pathBudget)
-
-	// Layout: " mark " + time + method + path + sep + " " + meta + " "
-	fixed := 3 + lipgloss.Width(timeCol) + 1 + lipgloss.Width(method) + 1 +
-		lipgloss.Width(pathCol) + 1 + lipgloss.Width(metaCol) + 1
-	sep := strings.Repeat(" ", max(0, width-fixed))
-	return " " + markCol + " " + timeCol + " " + method + " " + pathCol + sep + " " + metaCol + " "
+	return row + padCell(st, meta, c.replay)
 }
 
 // emptyList renders the no-deliveries state: a short explanation plus a
@@ -256,7 +259,7 @@ func emptyList(st style.Styles, s listState, width int) []string {
 	hint := st.TruncateEnd(" waiting for webhooks", width)
 	if s.filter != "" {
 		return []string{hint, "",
-			st.Empty.Render(st.TruncateEnd("no deliveries match "+s.filter, width))}
+			st.Empty.Render(st.TruncateEnd("no deliveries match "+style.EscapeInline(s.filter), width))}
 	}
 	example := fmt.Sprintf(" curl -X POST %s/test -d '{\"hello\":\"world\"}'", s.listenURL)
 	return []string{

@@ -4,11 +4,13 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"sort"
 	"strings"
 	"time"
 	"unicode/utf8"
 
+	"github.com/charmbracelet/bubbles/viewport"
 	"github.com/charmbracelet/lipgloss"
 
 	"github.com/DJJW26/hookline/internal/delivery"
@@ -22,6 +24,7 @@ var detailTabs = []string{"body", "headers", "raw", "response"}
 // bodies render their head plus a notice. Keeps 5 MB payloads from ever
 // freezing the render loop.
 const maxRenderBytes = 100 << 10
+const asyncPreviewBytes = 64 << 10
 
 type detailModel struct {
 	tab    int
@@ -31,13 +34,15 @@ type detailModel struct {
 	cacheKey    string
 	cache       string
 	prettyCache map[string]jsonPreview
+	viewport    viewport.Model
+	viewportKey string
 }
 
 // prettyCacheMax bounds the pretty-JSON cache.
 const prettyCacheMax = 32
 
 func newDetailModel() detailModel {
-	return detailModel{prettyCache: map[string]jsonPreview{}}
+	return detailModel{prettyCache: map[string]jsonPreview{}, viewport: viewport.New(0, 0)}
 }
 
 // setTab clamps and resets scroll.
@@ -66,70 +71,136 @@ func selectedDelivery(items []*delivery.Delivery, l *listModel) *delivery.Delive
 	return items[idx]
 }
 
-// View renders the detail panel for delivery d (nil renders a hint). When
-// a replay outcome exists for d, the response tab shows it — the target's
-// actual answer, not just a status number.
-func (d *detailModel) View(st style.Styles, sel *delivery.Delivery, replayed *replayInfo, w, h int, focused bool) string {
-	if w < 8 || h < 4 {
-		return st.Panel.Render("")
+func detailChrome(height int) int {
+	if height >= 8 {
+		return 5 // borders, title, tabs, metadata
 	}
+	return 4 // borders, title, compact tabs
+}
+
+func (d *detailModel) prepare(st style.Styles, sel *delivery.Delivery, replayed *replayInfo, w, h int, keepScroll bool) {
+	if w < 3 || h < 4 {
+		return
+	}
+	d.viewport.Width = w - 2
+	d.viewport.Height = max(0, h-detailChrome(h))
+	body := st.Empty.Render("Use ↑/↓ in deliveries to inspect a request")
+	if sel != nil {
+		body = d.renderBody(st, sel, replayed, d.viewport.Width)
+	}
+	if d.viewportKey != body {
+		d.viewport.SetContent(body)
+		d.viewportKey = body
+	}
+	d.viewport.SetYOffset(d.scroll)
+	if !keepScroll {
+		d.scroll = d.viewport.YOffset
+	}
+}
+
+// View keeps the identity and tabs fixed while the native viewport scrolls.
+func (d detailModel) View(st style.Styles, sel *delivery.Delivery, replayed *replayInfo, w, h int, focused bool, marker func(float64) string) string {
 	panel := st.Panel
 	if focused {
 		panel = st.PanelFocus
 	}
 	inner := w - 2
-
-	var title, body string
-	if sel == nil {
-		title = " detail"
-		body = st.Empty.Render("select a delivery ↑↓")
-	} else {
-		title = paneTitle(st, " "+detailTabs[d.tab], detailNote(st, sel), inner)
-		body = d.renderBody(st, sel, replayed, inner)
-	}
-	content := lipgloss.JoinVertical(lipgloss.Left, title, body)
-
-	// content already includes the title row; inside the border there are
-	// exactly h-2 rows to fill (or scroll through).
-	lines := strings.Split(content, "\n")
-	viewH := h - 2
-	if viewH < 1 {
-		viewH = 1
-	}
-	if d.scroll > len(lines)-viewH {
-		d.scroll = max(0, len(lines)-viewH)
-	}
-	if d.scroll > 0 {
-		lines = lines[min(d.scroll, len(lines)):]
-	}
-	for len(lines) < viewH {
-		lines = append(lines, blankLine(inner))
-	}
-	if len(lines) > viewH {
-		lines = lines[:viewH]
-	}
-	for i, line := range lines {
-		if lipgloss.Width(line) > inner {
-			lines[i] = st.TruncateEnd(line, inner)
+	title := st.PanelTitle.Render(" INSPECTOR")
+	if sel != nil {
+		key := d.renderKey(sel, replayed, inner)
+		if d.cacheKey != key {
+			if len(sel.Body) >= asyncPreviewBytes && (d.tab == 0 || d.tab == 2) {
+				d.cacheKey, d.cache = key, st.Note.Render("Preparing preview…")
+			} else {
+				// Prepare manually assembled state locally so a preview never
+				// writes through a shared map.
+				d.prettyCache = maps.Clone(d.prettyCache)
+			}
 		}
 	}
-	return panel.Render(strings.Join(lines, "\n"))
+	d.prepare(st, sel, replayed, w, h, false)
+	if sel != nil {
+		title = paneTitle(st, title, detailNote(st, sel), inner)
+	}
+	labels := []string{"Body", "Headers", "Raw", "Response"}
+	if inner < 44 {
+		labels[3] = "Reply"
+	}
+	var tabs []string
+	for i, label := range labels {
+		name := fmt.Sprintf("%d %s", i+1, label)
+		if i == d.tab {
+			tabs = append(tabs, st.TabActive.Render("["+name+"]"))
+		} else {
+			tabs = append(tabs, st.Tab.Render(name))
+		}
+	}
+	rows := []string{title, " " + strings.Join(tabs, " ")}
+	if h >= 8 {
+		rows = append(rows, detailStatus(st, sel, replayed))
+	}
+	if progress, ok := d.scrollFraction(); ok && marker != nil {
+		rows[1] = paneTitle(st, rows[1], st.PanelNote.Render(marker(progress)), inner)
+	}
+	if d.viewport.Height > 0 {
+		rows = append(rows, strings.Split(d.viewport.View(), "\n")...)
+	}
+	return renderPanelRows(st, panel, rows, inner, h-2)
+}
+
+func (d *detailModel) scrollMax() int {
+	return max(0, d.viewport.TotalLineCount()-d.viewport.Height)
+}
+
+func (d *detailModel) scrollFraction() (float64, bool) {
+	last := d.scrollMax()
+	if last <= 0 || d.viewport.Height <= 0 {
+		return 0, false
+	}
+	return float64(min(last, d.scroll)) / float64(last), true
 }
 
 // detailNote is the right-aligned context on the title row: method, path,
-// size — everything needed to know what you're looking at without the list.
+// and query identify the request when the list is hidden.
 func detailNote(st style.Styles, sel *delivery.Delivery) string {
-	method := st.Method(sel.Method).Render(sel.Method)
-	path := st.TruncateEnd(sel.URL(), 40)
-	return st.PanelNote.Render(method + " " + path + " " + humanSize(sel.Size()))
+	method := st.Method(sel.Method).Render(style.EscapeInline(sel.Method))
+	path := style.EscapeInline(sel.URL())
+	return method + " " + st.PanelNote.Render(path)
+}
+
+func detailStatus(st style.Styles, sel *delivery.Delivery, replayed *replayInfo) string {
+	if sel == nil {
+		return ""
+	}
+	capture := st.RowDim.Render("Capture ") + st.StatusStyle(sel.ResponseStatus).Render(fmt.Sprintf("[%d]", sel.ResponseStatus))
+	size := st.RowDim.Render(strings.TrimSpace(strings.ToUpper(kindLabel(*sel)) + " " + humanSize(sel.Size())))
+	result := " " + size + "  " + capture
+	if replayed != nil {
+		code := replayed.res.StatusCode
+		badge := st.StatusStyle(code).Render(fmt.Sprintf("[%d]", code))
+		duration := st.RowDim.Render(replayed.res.Duration.Round(time.Millisecond).String())
+		result += "  " + st.RowDim.Render("Replay ") + badge + " " + duration
+	}
+	return result
+}
+
+func renderPanelRows(st style.Styles, panel lipgloss.Style, rows []string, width, height int) string {
+	frame := make([]string, height)
+	for i := range frame {
+		if i < len(rows) {
+			frame[i] = st.TruncateEnd(rows[i], width)
+		}
+		frame[i] += strings.Repeat(" ", max(0, width-lipgloss.Width(frame[i])))
+	}
+	return panel.Render(strings.Join(frame, "\n"))
 }
 
 // renderBody renders the active tab's content, memoised per
 // (id, tab, width, replayed). The replay outcome participates in the cache
 // key because the response tab changes when one lands.
 func (d *detailModel) renderBody(st style.Styles, sel *delivery.Delivery, replayed *replayInfo, width int) string {
-	key := fmt.Sprintf("%s|%d|%d|%v", sel.ID, d.tab, width, replayed != nil)
-	if key == d.cacheKey && d.cache != "" {
+	key := d.renderKey(sel, replayed, width)
+	if key == d.cacheKey {
 		return d.cache
 	}
 	var content string
@@ -139,13 +210,17 @@ func (d *detailModel) renderBody(st style.Styles, sel *delivery.Delivery, replay
 	case 1:
 		content = renderHeadersTab(st, sel, width)
 	case 2:
-		content = st.Plain(sel.Body, width)
+		content = boundedText(st, sel.Body, width)
 	default:
 		content = renderResponseTab(st, sel, replayed, width)
 	}
 	d.cacheKey = key
 	d.cache = content
 	return content
+}
+
+func (d *detailModel) renderKey(sel *delivery.Delivery, replayed *replayInfo, width int) string {
+	return fmt.Sprintf("%s|%d|%d|%v", sel.ID, d.tab, width, replayed != nil)
 }
 
 // renderBodyTab renders the body tab with a bounded JSON preview.
@@ -170,13 +245,37 @@ func (d *detailModel) renderBodyTab(st style.Styles, sel *delivery.Delivery, wid
 			b.WriteString("\n" + st.Note.Render("indentation exceeds the preview limit"))
 		}
 	case delivery.KindForm:
-		b.WriteString(st.Form(formPairs(sel.Body), width))
+		b.WriteString(st.Form(formPairs(previewHead(sel.Body)), width))
+		if len(sel.Body) > maxRenderBytes {
+			b.WriteString("\n" + st.Note.Render("… showing the start — y copies the full body"))
+		}
 	case delivery.KindBinary:
 		b.WriteString(st.HexDump(sel.Body, width))
 	default:
-		b.WriteString(st.Plain(sel.Body, width))
+		b.WriteString(boundedText(st, sel.Body, width))
 	}
 	return b.String()
+}
+
+// Cap text and form rendering as well as JSON to keep large payloads cheap
+// to inspect across resizes. Copy still reads the original captured body.
+func previewHead(src []byte) []byte {
+	if len(src) <= maxRenderBytes {
+		return src
+	}
+	end := maxRenderBytes
+	for end > maxRenderBytes-utf8.UTFMax+1 && !utf8.RuneStart(src[end]) {
+		end--
+	}
+	return src[:end]
+}
+
+func boundedText(st style.Styles, body []byte, width int) string {
+	text := st.Plain(previewHead(body), width)
+	if len(body) > maxRenderBytes {
+		text += "\n" + st.Note.Render("… showing the start — y copies the full body")
+	}
+	return text
 }
 
 type jsonPreview struct {
@@ -264,8 +363,8 @@ func renderHeadersTab(st style.Styles, sel *delivery.Delivery, width int) string
 	}
 	var b strings.Builder
 	for _, k := range keys {
-		vals := strings.Join(sel.Headers[k], ", ")
-		line := st.Key(k) + ": " + vals
+		vals := style.EscapeInline(strings.Join(sel.Headers[k], ", "))
+		line := st.Key(style.EscapeInline(k)) + ": " + vals
 		b.WriteString(st.TruncateEnd(line, width))
 		b.WriteString("\n")
 	}
@@ -293,7 +392,7 @@ func renderResponseTab(st style.Styles, sel *delivery.Delivery, replayed *replay
 	}
 	code := st.StatusStyle(replayed.res.StatusCode).Render(fmt.Sprintf("%d", replayed.res.StatusCode))
 	summary := "replay → " + code +
-		st.PanelNote.Render(fmt.Sprintf("  %s in %s", strings.TrimPrefix(replayed.target, "http://"), replayed.res.Duration.Round(time.Millisecond)))
+		st.PanelNote.Render(fmt.Sprintf("  %s in %s", style.EscapeInline(strings.TrimPrefix(replayed.target, "http://")), replayed.res.Duration.Round(time.Millisecond)))
 	return summary + "\n" + bodyText + "\n" +
 		st.PanelNote.Render("(auto-response was "+fmt.Sprintf("%d", sel.ResponseStatus)+")")
 }

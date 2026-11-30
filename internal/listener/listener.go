@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/DJJW26/hookline/internal/delivery"
@@ -40,6 +41,7 @@ type Listener struct {
 	host       string
 	port       int
 	onDelivery func(delivery.Delivery)
+	status     atomic.Int32
 
 	connMu   sync.Mutex
 	newConns map[net.Conn]struct{}
@@ -74,10 +76,6 @@ func Bind(cfg Config) (*Listener, error) {
 	if host == "" {
 		host = "127.0.0.1"
 	}
-	status := cfg.Status
-	if status == 0 {
-		status = http.StatusOK
-	}
 	maxBody := cfg.MaxBodyBytes
 	if maxBody <= 0 {
 		maxBody = defaultMaxBodyBytes
@@ -94,8 +92,13 @@ func Bind(cfg Config) (*Listener, error) {
 		ln: ln, host: host, port: port, onDelivery: cfg.OnDelivery,
 		newConns: make(map[net.Conn]struct{}),
 	}
+	status := cfg.Status
+	if status == 0 {
+		status = http.StatusOK
+	}
+	l.status.Store(int32(status))
 	l.srv = &http.Server{
-		Handler: l.handler(status, maxBody), DisableGeneralOptionsHandler: true,
+		Handler: l.handler(maxBody), DisableGeneralOptionsHandler: true,
 		ConnState: l.trackNewConn,
 	}
 	return l, nil
@@ -123,6 +126,24 @@ func (l *Listener) trackNewConn(conn net.Conn, state http.ConnState) {
 // Port returns the port actually bound, which may differ from Config.Port
 // when an ephemeral port was requested.
 func (l *Listener) Port() int { return l.port }
+
+// BindAddress returns the address used to bind the listener.
+func (l *Listener) BindAddress() string { return l.host }
+
+// Status returns the final HTTP status configured for new captures.
+func (l *Listener) Status() int { return int(l.status.Load()) }
+
+// SetStatus changes the final HTTP status for new captures.
+func (l *Listener) SetStatus(status int) error {
+	if err := ValidateStatus(status); err != nil {
+		return err
+	}
+	if status == 0 {
+		status = http.StatusOK
+	}
+	l.status.Store(int32(status))
+	return nil
+}
 
 // URL returns the base URL the listener answers on, e.g. http://127.0.0.1:4040.
 // Wildcard binds display as localhost — a URL clients can actually dial.
@@ -159,8 +180,9 @@ func (l *Listener) Stop(ctx context.Context) error {
 }
 
 // handler builds the capture handler used for every method and path.
-func (l *Listener) handler(status int, maxBody int64) http.Handler {
+func (l *Listener) handler(maxBody int64) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		status := l.Status()
 		body, readErr := io.ReadAll(io.LimitReader(r.Body, maxBody+1))
 		_ = r.Body.Close()
 		if readErr != nil {

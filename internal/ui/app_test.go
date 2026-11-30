@@ -53,11 +53,12 @@ func newTestApp(t *testing.T, initial []delivery.Delivery) *Model {
 	events := make(chan CaptureEvent, 8)
 	clearedFlag = false
 	m := New(Config{
-		Version:   "test",
-		ListenURL: "http://127.0.0.1:4040",
-		Events:    events,
-		Initial:   initial,
-		OnClear:   func() (uint64, error) { clearedFlag = true; return 0, nil },
+		Version:      "test",
+		ListenURL:    "http://127.0.0.1:4040",
+		Events:       events,
+		Initial:      initial,
+		OnClear:      func() (uint64, error) { clearedFlag = true; return 0, nil },
+		ReduceMotion: true,
 	}, style.New(theme), theme)
 	m.Update(tea.WindowSizeMsg{Width: 120, Height: 30})
 	return m
@@ -79,6 +80,11 @@ func sendKey(t *testing.T, m *Model, s string) tea.Cmd {
 	}
 	model, cmd := m.Update(key)
 	*m = *model.(*Model)
+	// Run submitted filesystem operations to completion for tests that
+	// exercise the settled state of a prompt.
+	if cmd != nil && (m.targetSaving || m.clearing || m.fixtureSaving) {
+		_, cmd = m.Update(cmd())
+	}
 	return cmd
 }
 
@@ -216,7 +222,7 @@ func TestHelpOverlayToggles(t *testing.T) {
 		t.Fatal("? should open help")
 	}
 	view := m.View()
-	for _, want := range []string{"navigate", "actions", "replay to target", "quit"} {
+	for _, want := range []string{"navigate", "replay and export", "replay selected", "quit"} {
 		if !strings.Contains(view, want) {
 			t.Errorf("help overlay missing %q", want)
 		}
@@ -348,7 +354,7 @@ func TestReplayRoundTrip(t *testing.T) {
 	}
 }
 
-func TestEditorDoneEntersDiffAndDiscard(t *testing.T) {
+func TestEditorDoneEntersDiffAndCanReturnToDraft(t *testing.T) {
 	in := testDelivery("POST", "/hooks/x", `{"count":1}`)
 	m := newTestApp(t, []delivery.Delivery{in})
 
@@ -366,8 +372,17 @@ func TestEditorDoneEntersDiffAndDiscard(t *testing.T) {
 	assertFrameFits(t, view, m.width, m.height)
 
 	sendKey(t, m, "esc")
+	if m.mode != modeNormal || m.pending == nil {
+		t.Fatal("esc should leave the diff with the edit intact")
+	}
+	sendKey(t, m, "d")
+	if m.mode != modeDiff {
+		t.Fatal("d should reopen the draft")
+	}
+	sendKey(t, m, "D")
+	sendKey(t, m, "y")
 	if m.mode != modeNormal || m.pending != nil {
-		t.Error("esc should discard the edit")
+		t.Fatal("discard confirmation should remove the draft")
 	}
 }
 
@@ -412,7 +427,7 @@ func TestDiffReviewShowsTrailingNewlineChanges(t *testing.T) {
 	in := testDelivery("POST", "/hook", "value")
 	m := newTestApp(t, []delivery.Delivery{in})
 	m.Update(editorDoneMsg{d: in, body: []byte("value\n")})
-	if !strings.Contains(m.bodyView(), "\n│+") {
+	if !strings.Contains(m.diffView(), "\n│+") {
 		t.Fatal("adding a trailing newline should appear as an added line")
 	}
 }
@@ -671,17 +686,16 @@ func TestClickSelectsRowInListPaneOnly(t *testing.T) {
 	a := testDelivery("POST", "/first", `{}`)
 	b := testDelivery("GET", "/second", `{}`)
 	m := newTestApp(t, []delivery.Delivery{a, b})
-	// Click row 1 (y=4) at x=5 — inside the list pane.
-	m.Update(tea.MouseMsg{Button: tea.MouseButtonLeft, X: 5, Y: 4})
-	if m.list.selectedID == a.ID {
-		t.Log("clicked second row selection:", m.list.selectedID)
+	y := m.listFirstY()
+	m.Update(tea.MouseMsg{Button: tea.MouseButtonLeft, X: 5, Y: y + 1})
+	if m.list.selectedID != a.ID {
+		t.Fatalf("click on the second list row selected %q instead of %q", m.list.selectedID, a.ID)
 	}
 	// Click far right (detail pane) — must be ignored.
 	detailSide := m.listWidth() + 10
-	m.Update(tea.MouseMsg{Button: tea.MouseButtonLeft, X: detailSide, Y: 4})
-	// No panic and selection still valid is the contract here.
-	if m.list.selectedID == "" {
-		t.Error("selection lost after ignored click")
+	m.Update(tea.MouseMsg{Button: tea.MouseButtonLeft, X: detailSide, Y: y})
+	if m.list.selectedID != a.ID {
+		t.Error("inspector click changed the selected delivery")
 	}
 }
 

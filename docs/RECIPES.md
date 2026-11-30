@@ -5,6 +5,9 @@ receiver listens on `127.0.0.1:3000` and Hookline listens on
 `127.0.0.1:4041`. Install Hookline and Python 3 before starting.
 [Installation](../README.md#install)
 
+These recipes use the current source build's `E` shortcut for the external
+editor. On `v0.2.0`, use lowercase `e` for that editor.
+
 ## Local quickstart
 
 Save the following as `receiver.py` in a scratch directory. The optional `--stripe` mode is used in the next recipe. The basic mode needs only the Python standard library.
@@ -87,7 +90,7 @@ Invoke-WebRequest -Uri 'http://127.0.0.1:4041/hooks/demo?source=local' `
   -Method Post -ContentType 'application/json' -Body '{"hello":"world"}'
 ```
 
-Select the captured request and press `enter` to inspect it. Press `r` to replay it and `4` in the detail pane to see the receiver’s `200` and echoed `/hooks/demo?source=local`. Press `e`, change `"world"` to `"hookline"`, save, and exit your editor. Review the diff and press `s`. The receiver prints the new body. Press `q` to quit Hookline and Ctrl+C in the receiver terminal to stop it.
+Select the captured request and press `enter` to inspect it. Press `r` to replay it and `4` in the detail pane to see the receiver’s `200` and echoed `/hooks/demo?source=local`. Press `E`, change `"world"` to `"hookline"`, save, and exit your editor. Review the diff and press `s`. The receiver prints the new body. Press `q` to quit Hookline and Ctrl+C in the receiver terminal to stop it.
 
 ## Stripe CLI with signature verification
 
@@ -128,7 +131,7 @@ py -3 -m venv .venv
    ```
 
 3. In another terminal, run `stripe trigger payment_intent.succeeded` in the same sandbox. Check that Hookline captured `/hooks/stripe?source=cli`. Press `q`, then start Hookline again with the same command **in the same terminal** so it keeps its history and secret. [Trigger command](https://docs.stripe.com/cli/trigger)
-4. Select the saved delivery and press `e`. Add `"hookline_test": true,` as the first property inside the top-level JSON object. Save and exit, then press `s` in diff review. In the receiver terminal, or under `enter` then `4` in Hookline, look for `"signature": "verified"`, `"edited": true`, and `"path": "/hooks/stripe?source=cli"`. The receiver verifies the exact bytes before decoding the JSON.
+4. Select the saved delivery and press `E`. Add `"hookline_test": true,` as the first property inside the top-level JSON object. Save and exit, then press `s` in diff review. In the receiver terminal, or under `enter` then `4` in Hookline, look for `"signature": "verified"`, `"edited": true`, and `"path": "/hooks/stripe?source=cli"`. The receiver verifies the exact bytes before decoding the JSON.
 
 ## Razorpay and Cashfree Payment Gateway replay
 
@@ -150,7 +153,7 @@ handler is responsible for checking the signature.
    `hookline --port 4041 --target http://127.0.0.1:3000 --sign razorpay`
    or replace `razorpay` with `cashfree`.
 3. POST a synthetic event to Hookline on the path your test handler expects.
-   Press `r` to resend it, or press `e`, save an edit, and press `s` in
+   Press `r` to resend it, or press `E`, save an edit, and press `s` in
    diff review. Check the handler's verification result in the Response tab.
    It verifies the incoming body bytes, and Cashfree also uses the fresh
    timestamp sent with the replay.
@@ -164,3 +167,44 @@ handler is responsible for checking the signature.
 3. In a GitHub test repository you administer, open **Settings → Webhooks → Add webhook**. Use the tunnel’s public HTTPS URL with `/hooks/github?source=test` appended as the payload URL. Set the content type to `application/json`, choose **Just the push event**, and add the webhook. GitHub sends an initial `ping`. Make a test push if you also want to inspect a `push` event. [Create webhooks](https://docs.github.com/en/webhooks/using-webhooks/creating-webhooks)
 4. Select the delivery in Hookline and check `X-GitHub-Event` in the Headers tab. Press `r`. The receiver should show `/hooks/github?source=test`. The target `http://127.0.0.1:3000` is a base URL. If you use `http://127.0.0.1:3000/debug` instead, the replay goes to `/debug/hooks/github?source=test` on the receiver.
 5. In GitHub’s **Recent Deliveries**, the original `200` and `X-Hookline-ID` come from Hookline’s capture listener. That response acknowledges receipt. The dev receiver processes the payload when you replay it, and the Response tab shows its separate result. Hookline displays any history save failures in the TUI. When finished, disable or remove the test webhook and stop the tunnel. [Viewing webhook deliveries](https://docs.github.com/en/webhooks/testing-and-troubleshooting-webhooks/viewing-webhook-deliveries)
+
+## Webhook regression fixtures
+
+Use a current source build for fixture support.
+
+1. Capture a delivery that reproduces the failure. Select it and press `w`
+   to open a fixture draft in your configured editor. Export supports
+   complete text bodies up to 2 MiB.
+2. Review the path, raw query, headers, and body. The draft starts with a
+   small set of content type and event metadata headers. Captured credentials
+   and signature headers are omitted. Replace private values in the path,
+   query, body, and event metadata with test values while keeping the parts
+   that reproduce the bug. The JSON `body` string preserves the request
+   bytes when decoded, including whitespace and decimal formatting.
+   Keep `body` as a JSON string. Use `"body": ""` for an intentionally
+   empty request. A missing or null body stops replay before any HTTP request.
+3. Save and close the editor. Enter a new fixture path and press Enter to
+   save it. Use Ctrl+E to reopen the draft or Esc to discard it. The fixture
+   is separate from capture history, and an existing file is preserved.
+4. Start your test handler against isolated test state. Replay the fixture
+   with an explicit loopback IP and the HTTP status your test expects.
+
+   ```sh
+   hookline fixture replay --file fixtures/payment-captured.json \
+     --target http://127.0.0.1:3000 --expect-status 204 --timeout 5s
+   ```
+
+   For a signature-verifying handler, add `--sign razorpay` or another
+   supported provider and set `HOOKLINE_SIGN_SECRET` to the matching test
+   secret. Hookline signs the saved body at send time. The command exits
+   with status 0 for a matching response and 1 on mismatch or error. It
+   prints a status summary and leaves the response body out of the output.
+5. Assert the application state in your test. For a duplicate payment,
+   replay the same fixture twice and check that the order was credited
+   once. Both requests can return the same successful HTTP status.
+
+The repository's synthetic Razorpay test verifies the signature and the
+single-credit assertion against an in-memory handler. Run it with
+`go test ./cmd/hookline -run TestFixtureReplayPaymentIsCreditedOnce`.
+The existing GitHub Actions Go test matrix includes it. The fixture lives
+at `cmd/hookline/testdata/razorpay-payment-captured.json` in the repository.

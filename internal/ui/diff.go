@@ -13,6 +13,7 @@ import (
 // maxDiffLines caps each side before diffing; larger bodies get a notice
 // instead of an unbounded matrix.
 const maxDiffLines = 2000
+const maxDiffBytes = 1 << 20
 
 // diffLine is one output row of the diff.
 type diffLine struct {
@@ -63,17 +64,36 @@ func lineDiff(oldLines, newLines []string) []diffLine {
 	return out
 }
 
-// renderDiff renders the diff body for the review pane, wrapped to width.
-func renderDiff(st style.Styles, oldBody, newBody []byte, width int) (string, bool) {
+type preparedDiff struct {
+	lines      []diffLine
+	reviewable bool
+}
+
+func calculateDiff(oldBody, newBody []byte) preparedDiff {
+	if len(oldBody)+len(newBody) > maxDiffBytes {
+		return preparedDiff{}
+	}
 	oldLines := splitLines(string(oldBody))
 	newLines := splitLines(string(newBody))
 	if len(oldLines) > maxDiffLines || len(newLines) > maxDiffLines {
+		return preparedDiff{}
+	}
+	return preparedDiff{lines: lineDiff(oldLines, newLines), reviewable: true}
+}
+
+// renderDiff renders the diff body for the review pane, wrapped to width.
+func renderDiff(st style.Styles, oldBody, newBody []byte, width int) (string, bool) {
+	return calculateDiff(oldBody, newBody).render(st, width)
+}
+
+func (d preparedDiff) render(st style.Styles, width int) (string, bool) {
+	if !d.reviewable {
 		return st.Wrap(st.Note.Render("Diff too large to review. Replay unavailable."), width), false
 	}
 	var b strings.Builder
 	b.WriteString(st.DiffHunk.Render("--- received") + "\n")
 	b.WriteString(st.DiffHunk.Render("+++ edited") + "\n")
-	for _, dl := range lineDiff(oldLines, newLines) {
+	for _, dl := range d.lines {
 		var ln string
 		text := style.EscapeInline(dl.text)
 		switch dl.kind {
@@ -92,8 +112,15 @@ func renderDiff(st style.Styles, oldBody, newBody []byte, width int) (string, bo
 }
 
 func (p *pendingEdit) review(st style.Styles, width int) ([]string, bool) {
+	if p.calculating {
+		return []string{st.TruncateEnd("Preparing diff…", width)}, false
+	}
 	if p.reviewLines == nil || p.reviewWidth != width {
-		content, reviewable := renderDiff(st, p.orig.Body, p.next.Body, width)
+		if p.calculation == nil {
+			diff := calculateDiff(p.orig.Body, p.next.Body)
+			p.calculation = &diff
+		}
+		content, reviewable := p.calculation.render(st, width)
 		if p.next.Truncated {
 			warning := st.Note.Render("Body was truncated. Replay unavailable.")
 			content = st.Wrap(warning, width) + "\n" + content

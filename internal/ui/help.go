@@ -13,11 +13,8 @@ import (
 // pure view. Narrow terminals fall back to a single column.
 type helpModel struct{}
 
-// View renders the help panel sized to fit within width×height. When the
-// rows cannot fit the height, blank separators go first, then the tail is
-// cut with a pointer to the README — the overlay must never overflow the
-// frame.
-func (helpModel) View(st style.Styles, width, height int) string {
+// View fits key reference rows into the panel. Narrow layouts scroll.
+func (helpModel) View(st style.Styles, width, height int, offsets ...int) string {
 	keyW := 0
 	for _, sec := range helpSections {
 		for _, h := range sec.hints {
@@ -39,16 +36,19 @@ func (helpModel) View(st style.Styles, width, height int) string {
 	if n := len(rows); n > 0 && rows[n-1][0] == "" {
 		rows = rows[:n-1]
 	}
-	rows = fitHelpRows(st, rows, height-4) // minus panel padding (2) + border (2)
-
+	avail := max(1, height-4)
 	var panel string
-	if twoColumnFits(rows, width) {
+	if len(rows) <= 2*avail && twoColumnFits(rows, width) {
 		half := (len(rows) + 1) / 2
 		left := columnBlock(rows[:half])
 		right := columnBlock(rows[half:])
 		panel = st.HelpPanel.Render(lipgloss.JoinHorizontal(lipgloss.Top, left, "   ", right))
 	} else {
-		panel = st.HelpPanel.Render(columnBlock(rows))
+		offset := 0
+		if len(offsets) > 0 {
+			offset = min(offsets[0], max(0, len(rows)-avail))
+		}
+		panel = st.HelpPanel.Render(columnBlock(rows[offset:min(len(rows), offset+avail)]))
 	}
 
 	if width > 0 && height > 0 {
@@ -57,29 +57,12 @@ func (helpModel) View(st style.Styles, width, height int) string {
 	return panel
 }
 
-// fitHelpRows drops blank separators, then tail rows, until the help fits
-// avail lines.
-func fitHelpRows(st style.Styles, rows [][]string, avail int) [][]string {
-	if avail < 3 {
-		avail = 3
+func (m *Model) clampHelpOffset() {
+	n := -1
+	for _, section := range helpSections {
+		n += len(section.hints) + 2
 	}
-	for len(rows) > avail {
-		cut := false
-		for i, r := range rows {
-			if r[0] == "" {
-				rows = append(rows[:i], rows[i+1:]...)
-				cut = true
-				break
-			}
-		}
-		if cut {
-			continue
-		}
-		rows = rows[:avail-1]
-		rows = append(rows, []string{st.Empty.Render("… more in README")})
-		break
-	}
-	return rows
+	m.helpOffset = min(m.helpOffset, max(0, n-max(1, m.bodyHeight()-4)))
 }
 
 // twoColumnFits reports whether splitting rows side-by-side stays within
