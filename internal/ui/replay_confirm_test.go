@@ -44,6 +44,39 @@ func TestDiffReviewBlocksOriginalReplayShortcuts(t *testing.T) {
 	}
 }
 
+func TestReplayOutcomesEvictOnlyOldestCompletedOutcome(t *testing.T) {
+	m := newTestApp(t, nil)
+	var ids []string
+	for range replayMaxEntries {
+		d := testDelivery("POST", "/hook", "")
+		ids = append(ids, d.ID)
+		m.Update(replayResultMsg{d: d, res: replay.Result{StatusCode: http.StatusOK}})
+	}
+
+	refreshed := delivery.Delivery{ID: ids[0], Method: "POST", Path: "/hook"}
+	m.Update(replayResultMsg{d: refreshed, res: replay.Result{StatusCode: http.StatusAccepted}})
+	if len(m.replayByID) != replayMaxEntries || m.replayByID[refreshed.ID].res.StatusCode != http.StatusAccepted {
+		t.Fatal("updating an existing replay outcome changed the cache size or kept the old status")
+	}
+
+	newest := testDelivery("POST", "/hook", "")
+	m.Update(replayResultMsg{d: newest, res: replay.Result{StatusCode: http.StatusNoContent}})
+	if len(m.replayByID) != replayMaxEntries || m.replayByID[newest.ID].res.StatusCode != http.StatusNoContent {
+		t.Fatal("inserting a new outcome failed to preserve the cache capacity or store the result")
+	}
+	if _, exists := m.replayByID[ids[1]]; exists {
+		t.Fatal("the least recently completed result was not evicted")
+	}
+	for i, id := range ids {
+		if i == 1 {
+			continue
+		}
+		if _, exists := m.replayByID[id]; !exists {
+			t.Errorf("lost retained outcome for %s", id)
+		}
+	}
+}
+
 func TestRemoteReplayConfirmationSendsReviewedEditOnce(t *testing.T) {
 	in := testDelivery(http.MethodPost, "/hooks/source", `{"count":1}`)
 	in.Query = "source=demo"

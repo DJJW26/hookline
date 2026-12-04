@@ -21,13 +21,15 @@ import (
 // openEditor writes d's body to a temp file, suspends the TUI, and runs the
 // user's editor on it. The command it returns completes when the editor
 // exits, carrying the (possibly edited) file contents.
-func openEditor(d delivery.Delivery) tea.Cmd {
+func (m *Model) openEditor(d delivery.Delivery) tea.Cmd {
+	m.editorRevision++
+	revision := m.editorRevision
 	ext := ".txt"
 	if d.Kind() == delivery.KindJSON {
 		ext = ".json"
 	}
 	return editFile(d.Body, ext, 0, func(body []byte, err error) tea.Msg {
-		return editorDoneMsg{d: d, body: body, err: err}
+		return editorDoneMsg{d: d, body: body, err: err, revision: revision}
 	})
 }
 

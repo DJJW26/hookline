@@ -16,8 +16,10 @@ import (
 	"github.com/DJJW26/hookline/internal/delivery"
 )
 
-// defaultMaxBodyBytes caps captured bodies when Config.MaxBodyBytes is unset.
-const defaultMaxBodyBytes = 10 << 20
+const (
+	defaultMaxBodyBytes          = 10 << 20
+	defaultMaxConcurrentCaptures = 64
+)
 
 // Config controls how a Listener binds and responds.
 type Config struct {
@@ -29,6 +31,9 @@ type Config struct {
 	Status int
 	// MaxBodyBytes caps the captured body; values <= 0 mean 10 MiB.
 	MaxBodyBytes int64
+	// MaxConcurrentCaptures limits requests reading a body or recording a
+	// capture. Values <= 0 mean 64.
+	MaxConcurrentCaptures int
 	// OnDelivery, when non-nil, is invoked from handler goroutines with each
 	// captured delivery.
 	OnDelivery func(delivery.Delivery)
@@ -80,6 +85,10 @@ func Bind(cfg Config) (*Listener, error) {
 	if maxBody <= 0 {
 		maxBody = defaultMaxBodyBytes
 	}
+	maxConcurrent := cfg.MaxConcurrentCaptures
+	if maxConcurrent <= 0 {
+		maxConcurrent = defaultMaxConcurrentCaptures
+	}
 	ln, err := net.Listen("tcp", net.JoinHostPort(host, strconv.Itoa(cfg.Port)))
 	if err != nil {
 		return nil, fmt.Errorf("listener: listen on %s: %w", host, err)
@@ -98,8 +107,13 @@ func Bind(cfg Config) (*Listener, error) {
 	}
 	l.status.Store(int32(status))
 	l.srv = &http.Server{
-		Handler: l.handler(maxBody), DisableGeneralOptionsHandler: true,
-		ConnState: l.trackNewConn,
+		Handler:                      l.handler(maxBody, maxConcurrent),
+		DisableGeneralOptionsHandler: true,
+		ConnState:                    l.trackNewConn,
+		ReadHeaderTimeout:            5 * time.Second,
+		ReadTimeout:                  30 * time.Second,
+		WriteTimeout:                 45 * time.Second,
+		IdleTimeout:                  60 * time.Second,
 	}
 	return l, nil
 }
@@ -127,8 +141,13 @@ func (l *Listener) trackNewConn(conn net.Conn, state http.ConnState) {
 // when an ephemeral port was requested.
 func (l *Listener) Port() int { return l.port }
 
-// BindAddress returns the address used to bind the listener.
-func (l *Listener) BindAddress() string { return l.host }
+// BindAddress reports the bound socket's address without its port.
+func (l *Listener) BindAddress() string {
+	if addr, ok := l.ln.Addr().(*net.TCPAddr); ok {
+		return addr.AddrPort().Addr().String()
+	}
+	return l.host
+}
 
 // Status returns the final HTTP status configured for new captures.
 func (l *Listener) Status() int { return int(l.status.Load()) }
@@ -161,8 +180,8 @@ func (l *Listener) URL() string {
 // so a torn request can never complete (and be recorded) after Stop
 // returns.
 func (l *Listener) Stop(ctx context.Context) error {
-	// A new connection may wait indefinitely for its first request. Close
-	// these immediately, leaving active captures for Shutdown to drain.
+	// Close connections still waiting for their first request immediately,
+	// leaving active captures for Shutdown to drain.
 	l.connMu.Lock()
 	l.stopping = true
 	for conn := range l.newConns {
@@ -180,8 +199,20 @@ func (l *Listener) Stop(ctx context.Context) error {
 }
 
 // handler builds the capture handler used for every method and path.
-func (l *Listener) handler(maxBody int64) http.Handler {
+func (l *Listener) handler(maxBody int64, maxConcurrent int) http.Handler {
+	active := make(chan struct{}, maxConcurrent)
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case active <- struct{}{}:
+			defer func() { <-active }()
+		default:
+			// Close this connection so net/http does not drain an unread
+			// upload before replying to an overloaded client.
+			w.Header().Set("Connection", "close")
+			w.Header().Set("Retry-After", "1")
+			http.Error(w, "capture capacity reached", http.StatusServiceUnavailable)
+			return
+		}
 		status := l.Status()
 		body, readErr := io.ReadAll(io.LimitReader(r.Body, maxBody+1))
 		_ = r.Body.Close()

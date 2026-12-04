@@ -2,6 +2,9 @@ package ui
 
 import (
 	"fmt"
+	"net"
+	"net/netip"
+	"strconv"
 	"strings"
 
 	"github.com/charmbracelet/lipgloss"
@@ -167,8 +170,20 @@ func (m *Model) headerLine() string {
 	brand := m.st.Brand.Render(style.GlyphBrand + " hookline")
 	listener := m.st.Idle.Render("[OFFLINE] viewing history")
 	if m.cfg.ListenURL != "" {
-		addr := style.EscapeInline(strings.TrimPrefix(m.cfg.ListenURL, "http://"))
-		listener = m.st.Live.Render("[LIVE]") + " " + m.st.HeaderID.Render("listening "+addr)
+		addr := strings.TrimPrefix(m.cfg.ListenURL, "http://")
+		badge := m.st.Live.Render("[LIVE]")
+		bind := strings.Trim(m.cfg.Runtime.Bind, "[]")
+		if ip, err := netip.ParseAddr(bind); err == nil {
+			addr = net.JoinHostPort(bind, strconv.Itoa(m.cfg.Runtime.Port))
+			ip = ip.Unmap()
+			switch {
+			case ip.IsUnspecified():
+				badge = m.st.ToastWarn.Render("[LIVE · ALL INTERFACES]")
+			case !ip.IsLoopback():
+				badge = m.st.ToastWarn.Render("[LIVE · NETWORK]")
+			}
+		}
+		listener = badge + " " + m.st.HeaderID.Render("listening "+style.EscapeInline(addr))
 	}
 	label := brand + "  " + listener
 	if m.workspace().bodyY == 1 {

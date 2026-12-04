@@ -54,15 +54,16 @@ binary, and it blends into whatever terminal you already customized.
 
 ## Install
 
-Download the archive for your operating system and architecture from
+Hookline is distributed as a standalone Go executable. Download the
+archive for your operating system and architecture from
 [GitHub Releases](https://github.com/DJJW26/hookline/releases/latest).
 Extract it and run `hookline --version` (`.\hookline.exe --version` in
 PowerShell). The release includes a SHA-256 checksum file.
 
 Razorpay and Cashfree Payment Gateway signing require `v0.2.0` or newer.
-In the `v0.2.0` binary, use `e` to open the external editor. The split
-between inline `e` and external `E`, runtime settings, and fixture
-commands described here require the current source build.
+Use `v0.3.0` or the current source build for the inline editor, runtime
+settings, fixture commands, and capture and history hardening described
+below. The external editor opens with `E` in `v0.3.0` and `e` in `v0.2.0`.
 
 To install with Go 1.27.2 or newer:
 
@@ -82,7 +83,7 @@ binary on your PATH.
 - [Capture and replay a sample locally](docs/RECIPES.md#local-quickstart) with shell and PowerShell commands.
 - [Replay an edited Stripe event with signature verification](docs/RECIPES.md#stripe-cli-with-signature-verification).
 - [Replay Razorpay and Cashfree Payment Gateway webhooks](docs/RECIPES.md#razorpay-and-cashfree-payment-gateway-replay).
-- [Turn a captured webhook into a regression fixture](docs/RECIPES.md#webhook-regression-fixtures) using the current source build.
+- [Turn a captured webhook into a regression fixture](docs/RECIPES.md#webhook-regression-fixtures).
 - [Capture and replay GitHub webhooks through an existing tunnel](docs/RECIPES.md#github-webhook-over-a-tunnel).
 
 ## Keys
@@ -114,8 +115,7 @@ inspection as the terminal shrinks. The footer shows the active keys.
 
 ## Runtime settings
 
-The current source build supports changing these settings inside the TUI.
-Press `,`, then the setting key.
+Press `,`, then the setting key to make changes from the TUI.
 
 | Key | Setting | Effect |
 |---|---|---|
@@ -127,6 +127,8 @@ Press `,`, then the setting key.
 
 The settings panel displays the active listener address and port. Use
 `--bind` and `--port` at startup to change them.
+The header flags binds that listen beyond loopback and shows the bound
+address. The listener accepts webhook requests without authentication.
 
 ## Themes
 
@@ -147,6 +149,10 @@ History is JSONL in `%LOCALAPPDATA%\hookline` on Windows or
 `$XDG_DATA_HOME/hookline` on macOS and Linux, with a fallback to
 `~/.local/share/hookline` when `XDG_DATA_HOME` is unset. Override the directory
 with `HOOKLINE_DATA_DIR`. History contains captured headers and bodies.
+On Unix, Hookline creates private history directories and log files and
+tightens permissions on the active log when it opens.
+Backups from earlier versions may still have their old permissions.
+
 The replay target lives in `config.json` next to it. Use a base URL such as
 `http://localhost:3000/api`. Hookline appends the delivery path and query.
 Use HTTP or HTTPS without a query or fragment. In the TUI, submit an empty
@@ -158,6 +164,17 @@ Cashfree Payment Gateway client secret for the receiver's test environment.
 Cashfree replays get a fresh timestamp along with the new signature.
 Set `HOOKLINE_CLIP_CMD` to use a local clipboard command such as
 `clip.exe` or `wl-copy` in place of OSC 52.
+
+### Capture limits
+
+Hookline allows 64 captures in flight by default. When
+the listener is at capacity it returns HTTP `503` with `Retry-After: 1`.
+The live UI queue holds up to 1,024 deliveries and 64 MiB of queued body
+buffers. When either limit is reached, Hookline still attempts to save
+the delivery and counts the skipped live update. The listener uses
+5-second header, 30-second read, 45-second write, and 60-second idle
+timeouts. See the [capture lifecycle](docs/ARCHITECTURE.md#data-flow-of-one-webhook)
+for how those limits are applied.
 
 ## Status
 

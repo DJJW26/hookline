@@ -55,6 +55,12 @@ func (m *Model) finishClear(msg historyClearedMsg) (tea.Model, tea.Cmd) {
 
 func (m *Model) resetHistory(generation uint64) {
 	m.historyGeneration = generation
+	// Closing history also invalidates any editor callback that still holds a capture.
+	m.editorRevision++
+	if m.inlineEditor != nil {
+		m.mode, m.focus = modeNormal, m.inlineEditor.focus
+		m.inlineEditor = nil
+	}
 	m.items, m.itemBuffer, m.visibleItems = nil, nil, nil
 	m.itemHead, m.sessionBytes = 0, 0
 	m.list = newListModel()
@@ -62,6 +68,7 @@ func (m *Model) resetHistory(generation uint64) {
 	clear(m.searchCache)
 	m.searchCacheBytes = 0
 	clear(m.replayByID)
+	m.replayOrder = nil
 	clear(m.unsaved)
 	m.visibleDirty = true
 	m.pendingReplay, m.pending = nil, nil
@@ -96,7 +103,7 @@ func (m *Model) ingest(events []CaptureEvent, closed bool) tea.Cmd {
 	m.syncSelection(before != m.list.selectedID)
 	var wait tea.Cmd
 	if !closed {
-		wait = waitForDelivery(m.cfg.Events)
+		wait = waitForDelivery(m.cfg.Events, m.cfg.OnCaptureDequeued)
 	}
 	if failure != nil {
 		d := failure.Delivery

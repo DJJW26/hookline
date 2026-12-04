@@ -29,16 +29,23 @@ library and each other, so they can be tested without a terminal.
 ## Data flow of one webhook
 
 1. `cmd/hookline` starts the listener with an `OnDelivery` callback.
-2. A request arrives. The handler reads up to 10 MiB plus one byte to
+2. The listener sets 5-second header, 30-second request read, 45-second
+   response write, and 60-second idle timeouts. It admits up to 64
+   requests at a time by default. Additional requests receive HTTP 503
+   with `Retry-After: 1` and are skipped before capture. An admitted
+   handler reads up to 10 MiB plus one byte to
    detect truncation, copies the headers and incoming Host, assigns an ID,
-   and builds a `Delivery`. It writes the response before invoking the
-   callback. A body read error skips capture and attempts an HTTP 400.
+   and builds a `Delivery`. It writes the response to the HTTP server's
+   response buffer before invoking the callback. A body read error skips
+   capture and attempts an HTTP 400.
 3. The callback attempts `store.Append`, then pushes the delivery and save
-   outcome into a 1024-slot channel without blocking for the UI. The HTTP
-   status acknowledges receipt. The status bar counts failed saves
-   separately from live updates dropped when the channel is full.
+   outcome into a 1,024-slot channel without blocking for the UI. Queued
+   body backing arrays also have a combined 64 MiB budget. If either
+   limit is hit, the callback counts a dropped live update. The status
+   bar reports dropped updates separately from failed saves.
 4. The UI's `waitForDelivery` command waits for the first event and drains
-   up to 32 captures into an ordered batch. `Update` prepends the captures
+   up to 32 captures into an ordered batch, releasing queue budget for
+   each dequeue. `Update` prepends the captures
    to keep the newest first, tracks unread and unsaved deliveries, and re-arms the
    pump. A successful history clear advances the capture generation. The
    UI applies that generation once, even when its first capture arrives
@@ -74,9 +81,10 @@ results to the model as messages from commands.
 - **Timestamps are date-aware** (`format.go` `dayTime`): today renders
   `15:04:05`, this week `Mon 15:04`, older `Jan 02 15:04` — the row math
   measures the rendered width, since it varies by age.
-- **Replay memory** (`app.go`): the last replay outcome per delivery is
-  remembered (map capped at 64 entries) — list rows carry a replay
-  status badge in the meta column, and the detail pane's response tab
+- **Replay memory** (`app.go`): the UI remembers the last outcome for
+  up to 64 deliveries. Updating an existing outcome refreshes its
+  recency. Adding a new outcome at capacity evicts the oldest one.
+  List rows carry a replay status badge, and the detail pane's response tab
   shows the target's actual answer (status, latency, target,
   response-body head) instead of only the auto-response. Replay toasts
   are colored by status class (≥400 bad, ≥300 warn, else good).
@@ -164,7 +172,13 @@ to 200 records. `Clear` truncates the active log through a separate write
 handle to support Windows append-mode rules. `--fresh` renames the active
 log after binding the port. The name uses
 `hookline-YYYYMMDD-HHMMSS.jsonl` with a sequence suffix for repeated
-rotations in the same second. Up to five generated backups are retained.
+rotations in the same second. Hookline creates the replacement active
+log before pruning generated backups to the configured retention count
+(five by default). If replacement fails after the rename, the error
+identifies the backup containing the previous active history.
+On Unix, new history directories and files use `0700` and `0600`,
+respectively. Opening history tightens group and other permissions on the
+active file. Existing directory and legacy backup modes are retained.
 The optional `truncated` flag marks partial bodies, and `force_query`
 preserves a bare query delimiter. The replay target, when set, is stored
 separately in `config.json` and can be cleared from the target prompt.

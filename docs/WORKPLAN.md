@@ -57,6 +57,12 @@ needs to test whether developers use it again.
 
 ## 6. Revisit distribution after the GitHub release
 
+Use GitHub Release archives for Windows, macOS, and Linux, with
+`go install` as the source-based option. Consider Homebrew or Scoop if
+pilot users have trouble installing or upgrading by hand. Defer npm
+until demand justifies maintaining a platform-specific binary package
+alongside the existing Go release.
+
 - [ ] **Review installation friction from the pilot.** Record operating systems, how participants installed Hookline, and where installation failed or required extra setup. Done when there is enough evidence to choose whether an additional channel is worth maintaining.
 - [ ] **Choose a package channel if it solves observed friction.** Compare npm, Homebrew, and Scoop against users’ existing tooling, platform coverage, and maintenance cost. Done when the decision records the audience and expected benefit. GitHub binaries can remain the only maintained channel if they meet the need.
 - [ ] **Publish to the chosen package channel if one is selected.** Distribute the same version as the GitHub release. Done when install and upgrade work on the supported platforms and the package reports the correct version.
@@ -67,8 +73,21 @@ needs to test whether developers use it again.
 - [x] **Verify the post-`v0.2.0` QA fixes on Windows.** Cover draft replay,
   missing fixture bodies, reopening the draft in each editor, and wheel
   scrolling. [QA record](FINDINGS.md#7-post-v020-source-qa)
-- [ ] **Run the release CI matrix on the candidate commit.** Verify the
-  race suite and smoke-test the built archives on all three platforms.
-- [ ] **Publish and verify the next tagged release.** Match the archives
-  and checksums with the tagged workflow output and verify the reported
-  version from a downloaded binary.
+- [x] **Bound capture work and the live queue.** Cover timeout settings,
+  overload and recovery, independent dropped-update counts, and byte
+  budget release on dequeue.
+- [x] **Protect active history and make rotation recoverable.** Cover
+  private Unix file creation and migration in tests. Keep prior backups
+  when creation of a replacement log fails.
+- [ ] **Run the CI race matrix on the candidate commit.** Confirm that
+  tests pass on Windows, macOS, and Linux.
+- [ ] **Run the release archive checks on the candidate commit.** Verify
+  all six archive checksums and boot an unpacked binary on Windows,
+  macOS, and Linux.
+- [ ] **Smoke-test an installed candidate.** Run capture, inspect, and
+  fixture replay against a disposable loopback receiver with isolated
+  history.
+- [ ] **Publish the verified commit.** Tag the candidate and confirm the
+  expected release notes, archives, and checksums are attached.
+- [ ] **Verify both public install paths.** Check the reported version
+  from a downloaded archive and from a clean `go install …@<tag>`.

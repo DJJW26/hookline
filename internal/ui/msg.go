@@ -32,11 +32,12 @@ type replayResultMsg struct {
 	generation uint64
 }
 
-// editorDoneMsg is sent after $EDITOR exits; body is the edited payload.
+// editorDoneMsg carries an edited payload and the revision of its editor.
 type editorDoneMsg struct {
-	d    delivery.Delivery
-	body []byte
-	err  error
+	d        delivery.Delivery
+	body     []byte
+	err      error
+	revision uint64
 }
 
 type diffPreparedMsg struct {

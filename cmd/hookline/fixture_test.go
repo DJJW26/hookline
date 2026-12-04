@@ -36,7 +36,7 @@ func TestFixtureReplayPaymentIsCreditedOnce(t *testing.T) {
 			w.WriteHeader(401)
 			return
 		}
-		if r.Method != "POST" || r.URL.RequestURI() != "/test/webhooks/razorpay" {
+		if r.Method != "POST" || r.URL.RequestURI() != "/test//webhooks/razorpay" {
 			w.WriteHeader(404)
 			return
 		}
@@ -66,7 +66,7 @@ func TestFixtureReplayPaymentIsCreditedOnce(t *testing.T) {
 	defer server.Close()
 
 	args := []string{"replay", "--file", "testdata/razorpay-payment-captured.json",
-		"--target", server.URL + "/test", "--sign", "razorpay", "--expect-status", "204"}
+		"--target", server.URL + "/test//", "--sign", "razorpay", "--expect-status", "204"}
 	for range 2 {
 		var out bytes.Buffer
 		if err := runFixture(args, &out); err != nil {

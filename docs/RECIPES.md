@@ -5,8 +5,8 @@ receiver listens on `127.0.0.1:3000` and Hookline listens on
 `127.0.0.1:4041`. Install Hookline and Python 3 before starting.
 [Installation](../README.md#install)
 
-These recipes use the current source build's `E` shortcut for the external
-editor. On `v0.2.0`, use lowercase `e` for that editor.
+These recipes use `E` for the external editor in `v0.3.0` and the current
+source build. On `v0.2.0`, use lowercase `e` for that editor.
 
 ## Local quickstart
 
@@ -170,7 +170,7 @@ handler is responsible for checking the signature.
 
 ## Webhook regression fixtures
 
-Use a current source build for fixture support.
+Use `v0.3.0` or the current source build for fixture support.
 
 1. Capture a delivery that reproduces the failure. Select it and press `w`
    to open a fixture draft in your configured editor. Export supports

@@ -18,13 +18,13 @@ import (
 )
 
 func runFixture(args []string, out io.Writer) error {
-	const usage = "Usage: hookline fixture replay --file PATH --target URL [--expect-status 200] [--timeout 15s] [--sign PROVIDER]"
+	const usage = "hookline fixture replay --file PATH --target URL [--expect-status 200] [--timeout 15s] [--sign PROVIDER]"
 	if len(args) == 1 && (args[0] == "--help" || args[0] == "-h") {
-		fmt.Fprintln(out, usage)
+		fmt.Fprintln(out, "Usage:", usage)
 		return nil
 	}
 	if len(args) == 0 || args[0] != "replay" {
-		return errors.New(usage)
+		return errors.New("usage: " + usage)
 	}
 	fs := flag.NewFlagSet("fixture replay", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
@@ -35,13 +35,13 @@ func runFixture(args []string, out io.Writer) error {
 	provider := fs.String("sign", "", "re-sign with "+strings.Join(sign.Supported(), ", "))
 	if err := fs.Parse(args[1:]); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
-			fmt.Fprintln(out, usage)
+			fmt.Fprintln(out, "Usage:", usage)
 			return nil
 		}
 		return err
 	}
 	if fs.NArg() != 0 || *file == "" || *target == "" {
-		return errors.New(usage)
+		return errors.New("usage: " + usage)
 	}
 	if *expected < 200 || *expected > 599 || *timeout <= 0 || *timeout > time.Minute {
 		return errors.New("expected status must be 200–599 and timeout must be positive and at most 1m")
