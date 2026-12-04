@@ -61,3 +61,39 @@ func TestCaptureHistoryClearSeparatesQueuedEvents(t *testing.T) {
 		t.Fatalf("stored history = %v, error %v", stored, err)
 	}
 }
+
+func TestCaptureHistoryLimitsQueuedBodyBytesButStillPersistsDrops(t *testing.T) {
+	st, err := store.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	h := &captureHistory{store: st, events: make(chan ui.CaptureEvent, 1), bodyBudget: 6}
+	h.record(delivery.Delivery{ID: "live", Body: make([]byte, 2, 4)})
+	h.record(delivery.Delivery{ID: "over byte budget", Body: make([]byte, 2, 4)})
+	h.record(delivery.Delivery{ID: "over item budget", Body: make([]byte, 1, 2)})
+	if got := h.queuedBytes.Load(); got != 4 {
+		t.Fatalf("queued body backing bytes = %d, want 4", got)
+	}
+	if got := h.dropped.Load(); got != 2 {
+		t.Fatalf("live drops = %d, want 2", got)
+	}
+	stored, err := st.LoadLast(3)
+	if err != nil || len(stored) != 3 {
+		t.Fatalf("stored captures = %d, error %v, want 3 retained", len(stored), err)
+	}
+	h.dequeued(<-h.events)
+	if got := h.queuedBytes.Load(); got != 0 {
+		t.Fatalf("queued bytes after dequeue = %d, want 0", got)
+	}
+	h.record(delivery.Delivery{ID: "recovered", Body: make([]byte, 6)})
+	select {
+	case e := <-h.events:
+		if e.Delivery.ID != "recovered" {
+			t.Fatalf("wrong delivery queued: %q", e.Delivery.ID)
+		}
+		h.dequeued(e)
+	default:
+		t.Fatal("dequeue did not release the budget")
+	}
+}

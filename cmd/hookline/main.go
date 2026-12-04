@@ -34,6 +34,11 @@ import (
 // back to the version Go recorded in the build info.
 var version = "dev"
 
+const (
+	captureQueueEntries   = 1024
+	captureQueueBodyBytes = 64 << 20
+)
+
 func main() {
 	if version == "dev" || version == "" {
 		if info, ok := debug.ReadBuildInfo(); ok &&
@@ -101,7 +106,9 @@ func run() (runErr error) {
 	if err != nil {
 		return err
 	}
-	captures := &captureHistory{events: make(chan ui.CaptureEvent, 1024)}
+	captures := &captureHistory{
+		events: make(chan ui.CaptureEvent, captureQueueEntries),
+	}
 	ln, err := listener.Bind(listener.Config{
 		Host:       *bind,
 		Port:       *port,
@@ -167,6 +174,7 @@ func run() (runErr error) {
 		Version:              version,
 		ListenURL:            ln.URL(),
 		Events:               captures.events,
+		OnCaptureDequeued:    captures.dequeued,
 		Initial:              history,
 		Target:               targetURL,
 		Dropped:              &captures.dropped,
@@ -208,6 +216,8 @@ type captureHistory struct {
 	mu            sync.Mutex
 	store         *store.Store
 	events        chan ui.CaptureEvent
+	bodyBudget    int64
+	queuedBytes   atomic.Int64
 	generation    uint64
 	dropped       atomic.Int64
 	writeFailures atomic.Int64
@@ -220,11 +230,28 @@ func (h *captureHistory) record(d delivery.Delivery) {
 	if err != nil {
 		h.writeFailures.Add(1)
 	}
+	// Include the backing capacity because truncation can leave a small
+	// slice sharing a larger allocation. This budget covers only the
+	// channel, so it is released as the UI drains each event into a batch.
+	if h.bodyBudget <= 0 {
+		h.bodyBudget = captureQueueBodyBytes
+	}
+	bodyBytes := int64(cap(d.Body))
+	if bodyBytes > h.bodyBudget-h.queuedBytes.Load() {
+		h.dropped.Add(1)
+		return
+	}
+	h.queuedBytes.Add(bodyBytes)
 	select {
 	case h.events <- ui.CaptureEvent{Delivery: d, HistoryError: err, HistoryGeneration: h.generation}:
 	default:
+		h.queuedBytes.Add(-bodyBytes)
 		h.dropped.Add(1)
 	}
+}
+
+func (h *captureHistory) dequeued(event ui.CaptureEvent) {
+	h.queuedBytes.Add(-int64(cap(event.Delivery.Body)))
 }
 
 func (h *captureHistory) clear() (uint64, error) {

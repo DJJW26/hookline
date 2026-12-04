@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"net"
 	"net/url"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -34,14 +35,17 @@ type CaptureEvent struct {
 // Config wires the app to its environment. Everything here is injectable,
 // which is what keeps the UI testable without a terminal or a network.
 type Config struct {
-	Version    string
-	ListenURL  string // "" when not listening (offline viewing mode)
-	Events     <-chan CaptureEvent
-	Initial    []delivery.Delivery
-	Target     string                    // default replay target ("" = unset)
-	OnClear    func() (uint64, error)    // clears history and returns the new generation
-	TargetSave func(target string) error // persists a new replay target (wired to config.json)
-	replayDo   func(context.Context, string, delivery.Delivery, ...replay.Option) (replay.Result, error)
+	Version   string
+	ListenURL string // "" when not listening (offline viewing mode)
+	Events    <-chan CaptureEvent
+	// OnCaptureDequeued releases the producer's queue budget as the event
+	// pump reads each event. It runs on the command goroutine.
+	OnCaptureDequeued func(CaptureEvent)
+	Initial           []delivery.Delivery
+	Target            string                    // default replay target ("" = unset)
+	OnClear           func() (uint64, error)    // clears history and returns the new generation
+	TargetSave        func(target string) error // persists a new replay target (wired to config.json)
+	replayDo          func(context.Context, string, delivery.Delivery, ...replay.Option) (replay.Result, error)
 	// SignProvider enables signature re-signing on replay (from --sign):
 	// "" disables it; otherwise one of the internal/sign providers. When
 	// set, SignSecret (from HOOKLINE_SIGN_SECRET) must be too — a replay
@@ -49,7 +53,7 @@ type Config struct {
 	SignProvider string
 	SignSecret   string
 	// Dropped, when non-nil, points at the live count of deliveries the
-	// capture callback dropped because the events channel was full. The
+	// capture callback dropped because the live queue reached a limit. The
 	// status line shows the count whenever it is non-zero — drops are
 	// surfaced, never silent.
 	Dropped *atomic.Int64
@@ -97,7 +101,8 @@ type Model struct {
 
 	// replayByID remembers the most recent replay outcome per delivery
 	// (row badges + the response tab); bounded by replayMaxEntries.
-	replayByID map[string]replayInfo
+	replayByID  map[string]replayInfo
+	replayOrder []string // least to most recently replayed
 
 	target         string
 	pending        *pendingEdit
@@ -220,7 +225,7 @@ func (m *Model) evictOld() {
 		delete(m.searchCache, old.ID)
 		m.list.forget(old.ID)
 		delete(m.detail.prettyCache, old.ID)
-		delete(m.replayByID, old.ID)
+		m.forgetReplayOutcome(old.ID)
 		delete(m.unsaved, old.ID)
 	}
 	m.visibleItems = nil
@@ -229,7 +234,7 @@ func (m *Model) evictOld() {
 
 // waitForDelivery turns channel reads into messages; re-armed after every
 // delivery so the pump never stalls.
-func waitForDelivery(ch <-chan CaptureEvent) tea.Cmd {
+func waitForDelivery(ch <-chan CaptureEvent, dequeued func(CaptureEvent)) tea.Cmd {
 	if ch == nil {
 		return nil
 	}
@@ -238,6 +243,9 @@ func waitForDelivery(ch <-chan CaptureEvent) tea.Cmd {
 		if !ok {
 			return deliveriesDoneMsg{}
 		}
+		if dequeued != nil {
+			dequeued(d)
+		}
 		batch := captureBatch{events: []CaptureEvent{d}}
 		for len(batch.events) < 32 {
 			select {
@@ -245,6 +253,9 @@ func waitForDelivery(ch <-chan CaptureEvent) tea.Cmd {
 				if !ok {
 					batch.closed = true
 					return batch
+				}
+				if dequeued != nil {
+					dequeued(next)
 				}
 				batch.events = append(batch.events, next)
 			default:
@@ -257,7 +268,7 @@ func waitForDelivery(ch <-chan CaptureEvent) tea.Cmd {
 
 // Init starts the event pump and sets the terminal window title.
 func (m *Model) Init() tea.Cmd {
-	cmds := []tea.Cmd{waitForDelivery(m.cfg.Events)}
+	cmds := []tea.Cmd{waitForDelivery(m.cfg.Events, m.cfg.OnCaptureDequeued)}
 	title := "hookline"
 	if m.cfg.ListenURL != "" {
 		title += " — " + strings.TrimPrefix(m.cfg.ListenURL, "http://")
@@ -879,10 +890,7 @@ func (m *Model) applyReplayResult(msg replayResultMsg) (tea.Model, tea.Cmd) {
 		return m, m.showToast(toastBad, subject, msg.err.Error())
 	}
 	// Remember the outcome: it becomes the row badge and the response tab.
-	if len(m.replayByID) >= replayMaxEntries {
-		m.replayByID = map[string]replayInfo{}
-	}
-	m.replayByID[msg.d.ID] = replayInfo{target: msg.target, res: msg.res}
+	m.rememberReplayOutcome(msg.d.ID, replayInfo{target: msg.target, res: msg.res})
 	m.detail.cacheKey = "" // response tab content changed
 
 	kind := toastGood
@@ -899,6 +907,26 @@ func (m *Model) applyReplayResult(msg replayResultMsg) (tea.Model, tea.Cmd) {
 		text += fmt.Sprintf(" · re-signed (%s)", msg.resigned)
 	}
 	return m, m.showToast(kind, subject, text)
+}
+
+func (m *Model) rememberReplayOutcome(id string, outcome replayInfo) {
+	if _, exists := m.replayByID[id]; exists {
+		m.forgetReplayOutcome(id)
+	} else if len(m.replayOrder) == replayMaxEntries {
+		m.forgetReplayOutcome(m.replayOrder[0])
+	}
+	m.replayByID[id] = outcome
+	m.replayOrder = append(m.replayOrder, id)
+}
+
+func (m *Model) forgetReplayOutcome(id string) {
+	if _, exists := m.replayByID[id]; !exists {
+		return
+	}
+	delete(m.replayByID, id)
+	if pos := slices.Index(m.replayOrder, id); pos >= 0 {
+		m.replayOrder = slices.Delete(m.replayOrder, pos, pos+1)
+	}
 }
 
 func (m *Model) applyEditorDone(msg editorDoneMsg) (tea.Model, tea.Cmd) {

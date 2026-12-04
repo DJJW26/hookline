@@ -30,12 +30,16 @@ editor. Check the tag when documenting what users get from released binaries.
 - The CLI binds the listener before opening or rotating history. The
   listener snapshots the response status when each request begins and reads
   up to 10 MiB. It writes the acknowledgement before invoking the capture
-  callback. The callback attempts the JSONL append and queues the live event.
+  callback. The callback attempts the JSONL append before queuing the live
+  event. The queue has entry and body-byte limits. Its byte budget is
+  released on dequeue, including when the UI later ignores a stale event.
   Persistence failures and dropped UI events are tracked separately.
 - History caps stored bodies at 2 MiB and marks partial bodies as truncated.
   JSONL encodes the body as base64. The TUI loads up to 200 history records
   at startup and tracks selection by delivery ID. A successful clear
   advances the generation so stale events cannot repopulate cleared history.
+  Preserve private history creation on Unix and activate a usable new log
+  before pruning existing backups during rotation.
 - Bubble Tea v1 serializes UI state in `Update`. Commands perform replay,
   persistence, and expensive preview or diff work and return messages.
   Preserve the identity checks that reject stale results. Use the shared

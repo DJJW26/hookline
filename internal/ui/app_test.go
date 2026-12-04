@@ -64,6 +64,29 @@ func newTestApp(t *testing.T, initial []delivery.Delivery) *Model {
 	return m
 }
 
+func TestListenHeaderShowsBoundAddressAndExposure(t *testing.T) {
+	for _, tc := range []struct {
+		bind, badge, address string
+	}{
+		{"0.0.0.0", "[LIVE · ALL INTERFACES]", "0.0.0.0:4040"},
+		{"::", "[LIVE · ALL INTERFACES]", "[::]:4040"},
+		{"192.0.2.1", "[LIVE · NETWORK]", "192.0.2.1:4040"},
+		{"fe80::1%eth0", "[LIVE · NETWORK]", "[fe80::1%eth0]:4040"},
+		{"127.0.0.1", "[LIVE]", "127.0.0.1:4040"},
+		{"::1", "[LIVE]", "[::1]:4040"},
+	} {
+		t.Run(tc.bind, func(t *testing.T) {
+			m := newTestApp(t, nil)
+			m.cfg.ListenURL = "http://localhost:4040"
+			m.cfg.Runtime.Bind, m.cfg.Runtime.Port = tc.bind, 4040
+			got := m.headerLine()
+			if want := tc.badge + " listening " + tc.address; !strings.Contains(got, want) {
+				t.Errorf("header = %q, want %q", got, want)
+			}
+		})
+	}
+}
+
 // sendKey drives one keypress through Update.
 func sendKey(t *testing.T, m *Model, s string) tea.Cmd {
 	t.Helper()
@@ -849,7 +872,7 @@ func TestEvictOldDropsCachesWithOldest(t *testing.T) {
 		}
 		m.list.markUnread(it.ID)
 	}
-	m.replayByID[ids[2]] = replayInfo{target: "http://127.0.0.1:9999"}
+	m.rememberReplayOutcome(ids[2], replayInfo{target: "http://127.0.0.1:9999"})
 	if len(m.searchCache) != 3 || len(m.detail.prettyCache) != 3 || len(m.list.unread) != 3 || len(m.replayByID) != 1 {
 		t.Fatalf("cache setup incomplete: search=%d pretty=%d unread=%d replay=%d",
 			len(m.searchCache), len(m.detail.prettyCache), len(m.list.unread), len(m.replayByID))
@@ -886,6 +909,9 @@ func TestEvictOldDropsCachesWithOldest(t *testing.T) {
 	if _, ok := m.replayByID[ids[2]]; ok {
 		t.Error("replayByID kept the evicted delivery's outcome")
 	}
+	if len(m.replayOrder) != 0 {
+		t.Errorf("replayOrder kept the evicted delivery: %v", m.replayOrder)
+	}
 	// Surviving deliveries keep their entries.
 	if _, ok := m.searchCache[ids[1]]; !ok {
 		t.Error("searchCache lost the surviving delivery's haystack")
@@ -911,7 +937,7 @@ func TestConfirmClearResetsCounterAndCaches(t *testing.T) {
 	model, _ := m.Update(CaptureEvent{Delivery: d})
 	*m = *model.(*Model)
 	m.haystack(m.items[0])
-	m.replayByID[in.ID] = replayInfo{target: "http://127.0.0.1:9999"}
+	m.rememberReplayOutcome(in.ID, replayInfo{target: "http://127.0.0.1:9999"})
 	if m.sessionBytes == 0 {
 		t.Fatal("counter should be positive before the clear")
 	}
@@ -930,6 +956,9 @@ func TestConfirmClearResetsCounterAndCaches(t *testing.T) {
 	if len(m.searchCache) != 0 || len(m.detail.prettyCache) != 0 || len(m.replayByID) != 0 {
 		t.Errorf("caches not emptied on clear: search=%d pretty=%d replay=%d",
 			len(m.searchCache), len(m.detail.prettyCache), len(m.replayByID))
+	}
+	if len(m.replayOrder) != 0 {
+		t.Errorf("replayOrder retained history after clear: %v", m.replayOrder)
 	}
 }
 

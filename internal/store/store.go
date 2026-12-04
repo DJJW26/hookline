@@ -12,6 +12,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -26,6 +27,8 @@ const MaxBodyBytes = 2 << 20
 
 // fileName is the JSONL file managed inside the store directory.
 const fileName = "hookline.jsonl"
+const historyMode = 0o600
+const historyAppend = os.O_RDWR | os.O_APPEND
 
 // Store is a JSONL-backed persistence for deliveries.
 type Store struct {
@@ -38,19 +41,54 @@ type Store struct {
 // Open creates dir if needed and opens (or creates) hookline.jsonl inside it
 // for both appending and reading.
 func Open(dir string) (*Store, error) {
-	if err := os.MkdirAll(dir, 0o755); err != nil {
+	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return nil, fmt.Errorf("store: create directory %s: %w", dir, err)
 	}
 	path := filepath.Join(dir, fileName)
-	f, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR|os.O_APPEND, 0o644)
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|historyAppend, historyMode)
+	if errors.Is(err, os.ErrExist) {
+		f, err = os.OpenFile(path, historyAppend, 0)
+	}
 	if err != nil {
 		return nil, fmt.Errorf("store: open %s: %w", path, err)
+	}
+	if err := secureHistory(path, f); err != nil {
+		_ = f.Close()
+		return nil, fmt.Errorf("store: protect %s: %w", path, err)
 	}
 	if err := terminateLastLine(f); err != nil {
 		_ = f.Close()
 		return nil, fmt.Errorf("store: recover %s: %w", path, err)
 	}
 	return &Store{path: path, f: f, w: bufio.NewWriter(f)}, nil
+}
+
+// Check the opened file before tightening permissions on the handle. Refusing
+// paths that point elsewhere avoids changing permissions through a symlink.
+func secureHistory(path string, f *os.File) error {
+	info, err := historyInfo(path, f)
+	if err != nil {
+		return err
+	}
+	if runtime.GOOS != "windows" && info.Mode().Perm()&0o077 != 0 {
+		return f.Chmod(info.Mode().Perm() & historyMode)
+	}
+	return nil
+}
+
+func historyInfo(path string, f *os.File) (os.FileInfo, error) {
+	named, err := os.Lstat(path)
+	if err != nil {
+		return nil, err
+	}
+	opened, err := f.Stat()
+	if err != nil {
+		return nil, err
+	}
+	if !named.Mode().IsRegular() || !os.SameFile(named, opened) {
+		return nil, errors.New("history path no longer names the open regular file")
+	}
+	return opened, nil
 }
 
 // Separate any unterminated record from the next append. This preserves a
@@ -184,7 +222,8 @@ func (s *Store) Clear() error {
 // Rotate renames the current history file aside as
 // hookline-YYYYMMDD-HHMMSS.jsonl (with a sequence suffix on collisions)
 // and starts a fresh one, keeping at most maxKeep rotated files. It returns
-// the backup path, or "" when there was nothing to rotate.
+// the backup path once the old history has been moved, even if a fresh
+// active file cannot be created.
 func (s *Store) Rotate(maxKeep int) (string, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -195,35 +234,55 @@ func (s *Store) rotate(maxKeep int, now time.Time) (string, error) {
 	if s.f == nil {
 		return "", fmt.Errorf("store: %s is closed", s.path)
 	}
-	_ = s.w.Flush()
-	closeErr := s.f.Close()
+	if err := s.w.Flush(); err != nil {
+		return "", fmt.Errorf("store: flush %s before rotation: %w", s.path, err)
+	}
+	original, err := historyInfo(s.path, s.f)
+	if err != nil {
+		return "", fmt.Errorf("store: rotate %s: %w", s.path, err)
+	}
+	dir := filepath.Dir(s.path)
+	backup, err := reserveBackup(dir, now)
+	if err != nil {
+		return "", fmt.Errorf("store: reserve backup for %s: %w", s.path, err)
+	}
+
+	// Windows may deny renaming an open file. Close only after checks and
+	// reservation have succeeded, and reopen the original on failure.
+	err = s.f.Close()
 	s.f = nil
-	if closeErr != nil {
-		return "", fmt.Errorf("store: rotate %s: %w", s.path, closeErr)
+	if err == nil {
+		err = os.Rename(s.path, backup)
+	}
+	if err != nil {
+		cleanupErr := os.Remove(backup)
+		f, reopenErr := os.OpenFile(s.path, historyAppend, 0)
+		if reopenErr == nil {
+			var info os.FileInfo
+			info, reopenErr = historyInfo(s.path, f)
+			if reopenErr == nil && !os.SameFile(original, info) {
+				reopenErr = errors.New("history file was replaced during rotation")
+			}
+			if reopenErr == nil {
+				s.f, s.w = f, bufio.NewWriter(f)
+			} else {
+				_ = f.Close()
+			}
+		}
+		return "", fmt.Errorf("store: rotate %s: %w", s.path, errors.Join(err, cleanupErr, reopenErr))
 	}
 
-	var backup string
-	if _, statErr := os.Stat(s.path); statErr == nil {
-		dir := filepath.Dir(s.path)
-		var err error
-		backup, err = reserveBackup(dir, now)
-		if err != nil {
-			return "", fmt.Errorf("store: rotate %s: %w", s.path, err)
-		}
-		if err := os.Rename(s.path, backup); err != nil {
-			_ = os.Remove(backup)
-			return "", fmt.Errorf("store: rotate %s: %w", s.path, err)
-		}
-		pruneBackups(dir, maxKeep)
-	}
+	return backup, s.startFreshHistory(backup, maxKeep)
+}
 
-	f, openErr := os.OpenFile(s.path, os.O_CREATE|os.O_RDWR|os.O_APPEND, 0o644)
-	if openErr != nil {
-		return "", fmt.Errorf("store: rotate %s: %w", s.path, openErr)
+func (s *Store) startFreshHistory(backup string, maxKeep int) error {
+	f, err := os.OpenFile(s.path, os.O_CREATE|os.O_EXCL|historyAppend, historyMode)
+	if err != nil {
+		return fmt.Errorf("store: create fresh history %s (previous history kept at %s): %w", s.path, backup, err)
 	}
-	s.f = f
-	s.w = bufio.NewWriter(f)
-	return backup, nil
+	s.f, s.w = f, bufio.NewWriter(f)
+	pruneBackups(filepath.Dir(s.path), maxKeep)
+	return nil
 }
 
 // Reserve a name exclusively before renaming. The suffix sorts after the
@@ -254,7 +313,7 @@ func reserveBackup(dir string, t time.Time) (string, error) {
 			name = fmt.Sprintf("%s_%020d.jsonl", base, i)
 		}
 		path := filepath.Join(dir, name)
-		f, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o644)
+		f, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, historyMode)
 		if errors.Is(err, os.ErrExist) {
 			continue
 		}

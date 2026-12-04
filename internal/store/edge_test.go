@@ -121,6 +121,57 @@ func TestRotatePrunesOnlyGeneratedBackups(t *testing.T) {
 	}
 }
 
+func TestRotateLeavesHistoryOpenIfFlushFails(t *testing.T) {
+	s, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	if err := s.Append(delivery.Delivery{ID: "original"}); err != nil {
+		t.Fatal(err)
+	}
+	readOnly, err := os.Open(s.path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer readOnly.Close()
+	s.w.Reset(readOnly)
+	if _, err := s.w.WriteString("buffered"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Rotate(1); err == nil || !strings.Contains(err.Error(), "flush") {
+		t.Fatalf("expected rotation to report the flush failure, got %v", err)
+	}
+	got, err := s.LoadLast(1)
+	if err != nil || len(got) != 1 || got[0].ID != "original" {
+		t.Fatalf("rotation failure changed the open history: %v, %v", got, err)
+	}
+}
+
+func TestRotationKeepsBackupsWhenFreshHistoryCannotOpen(t *testing.T) {
+	dir := t.TempDir()
+	s := &Store{path: filepath.Join(dir, fileName)}
+	if err := os.Mkdir(s.path, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	old := filepath.Join(dir, "hookline-20261128-160000.jsonl")
+	latest := filepath.Join(dir, "hookline-20261128-160001.jsonl")
+	for _, backup := range []string{old, latest} {
+		if err := os.WriteFile(backup, []byte("saved history"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := s.startFreshHistory(latest, 1); err == nil || !strings.Contains(err.Error(), latest) {
+		t.Fatalf("expected an error identifying the preserved backup, got %v", err)
+	}
+	for _, backup := range []string{old, latest} {
+		got, err := os.ReadFile(backup)
+		if err != nil || string(got) != "saved history" {
+			t.Fatalf("backup %s changed after failure: %q, %v", backup, got, err)
+		}
+	}
+}
+
 // Edge-case probes: corrupt interior lines, append-after-clear, LoadLast
 // bounds, and concurrent Append racing Clear.
 

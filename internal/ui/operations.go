@@ -68,6 +68,7 @@ func (m *Model) resetHistory(generation uint64) {
 	clear(m.searchCache)
 	m.searchCacheBytes = 0
 	clear(m.replayByID)
+	m.replayOrder = nil
 	clear(m.unsaved)
 	m.visibleDirty = true
 	m.pendingReplay, m.pending = nil, nil
@@ -102,7 +103,7 @@ func (m *Model) ingest(events []CaptureEvent, closed bool) tea.Cmd {
 	m.syncSelection(before != m.list.selectedID)
 	var wait tea.Cmd
 	if !closed {
-		wait = waitForDelivery(m.cfg.Events)
+		wait = waitForDelivery(m.cfg.Events, m.cfg.OnCaptureDequeued)
 	}
 	if failure != nil {
 		d := failure.Delivery

@@ -5,6 +5,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"strings"
 	"sync"
@@ -13,6 +14,21 @@ import (
 
 	"github.com/DJJW26/hookline/internal/delivery"
 )
+
+func TestBindAddressReportsResolvedSocket(t *testing.T) {
+	l, err := Bind(Config{Host: "localhost"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer l.Stop(context.Background())
+
+	if ip := net.ParseIP(l.BindAddress()); !ip.IsLoopback() {
+		t.Errorf("bound address = %q, want a loopback IP", l.BindAddress())
+	}
+	if want := fmt.Sprintf("http://localhost:%d", l.Port()); l.URL() != want {
+		t.Errorf("dial URL = %q, want %q", l.URL(), want)
+	}
+}
 
 // reqSpec describes one request the test fires and what must be captured.
 type reqSpec struct {
