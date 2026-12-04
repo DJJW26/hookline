@@ -79,15 +79,17 @@ alongside the existing Go release.
 - [x] **Protect active history and make rotation recoverable.** Cover
   private Unix file creation and migration in tests. Keep prior backups
   when creation of a replacement log fails.
-- [ ] **Run the CI race matrix on the candidate commit.** Confirm that
-  tests pass on Windows, macOS, and Linux.
-- [ ] **Run the release archive checks on the candidate commit.** Verify
-  all six archive checksums and boot an unpacked binary on Windows,
-  macOS, and Linux.
-- [ ] **Smoke-test an installed candidate.** Run capture, inspect, and
-  fixture replay against a disposable loopback receiver with isolated
-  history.
-- [ ] **Publish the verified commit.** Tag the candidate and confirm the
-  expected release notes, archives, and checksums are attached.
-- [ ] **Verify both public install paths.** Check the reported version
-  from a downloaded archive and from a clean `go install …@<tag>`.
+- [x] **Run the CI race matrix on the candidate commit.** Windows, macOS,
+  and Linux passed on `42e0fb4`. [Candidate CI](https://github.com/DJJW26/hookline/actions/runs/47389144109)
+- [x] **Run the release archive checks on the candidate commit.** All
+  six checksums matched, and unpacked binaries booted on Windows, macOS,
+  and Linux. [Candidate archives](https://github.com/DJJW26/hookline/actions/runs/47389148902)
+- [x] **Smoke-test an installed candidate.** The Windows archive opened
+  existing `v0.2.0` history and settings, captured a new delivery,
+  exported a reviewed fixture, and replayed it with Razorpay signing.
+- [x] **Publish the verified commit.** GitHub published the tagged
+  notes, six archives, and checksums. [Release](https://github.com/DJJW26/hookline/releases/tag/v0.3.0)
+  · [Tagged workflow](https://github.com/DJJW26/hookline/actions/runs/47391603607)
+- [x] **Verify both public install paths.** The downloaded Windows
+  archive and a fresh `go install …@v0.3.0` executable both reported
+  `hookline v0.3.0`. All six public archives matched the release checksums.
