@@ -9,10 +9,20 @@ on:
 permissions:
   contents: read
 
-env:
-  GOTOOLCHAIN: local
-
 jobs:
+  docs:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Check local Markdown links and anchors
+        uses: lycheeverse/lychee-action@e7477775783ea5526144ba13e8db5eec57747ce8 # v2.9.0
+        with:
+          lycheeVersion: v0.24.2
+          args: --offline --include-fragments --no-progress './**/*.md'
+          fail: true
+      - name: Check release notes extraction
+        run: python3 -m unittest discover -s scripts -p 'test_*.py'
+
   lint:
     runs-on: ubuntu-latest
     steps:
@@ -20,11 +30,19 @@ jobs:
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go.mod
+      - name: Check formatting
+        run: |
+          unformatted="$(gofmt -l .)"
+          if [ -n "$unformatted" ]; then
+            printf 'Run gofmt on these files:\n%s\n' "$unformatted"
+            exit 1
+          fi
+      - name: Check module metadata
+        run: go mod tidy -diff
       - run: go vet ./...
       - uses: golangci/golangci-lint-action@ba0d7d2ec06a0ea1cb5fa41b2e4a3ab91d21278a # v9.3.0
         with:
           version: v2.15.0
-          args: --enable-only=staticcheck,ineffassign
 
   test:
     strategy:
@@ -38,7 +56,23 @@ jobs:
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go.mod
-      - run: go test -race -count=1 -timeout 600s ./...
+      - name: Race tests
+        if: runner.os != 'Linux'
+        run: go test -race -count=1 -timeout 600s ./...
+      - name: Race tests with coverage
+        if: runner.os == 'Linux'
+        run: go test -race -count=1 -timeout 600s -coverpkg=./... -coverprofile=coverage.out ./...
+      - name: Generate coverage report
+        if: runner.os == 'Linux'
+        run: |
+          go tool cover -func=coverage.out
+          go tool cover -html=coverage.out -o coverage.html
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: runner.os == 'Linux'
+        with:
+          name: go-coverage
+          path: coverage.html
+          if-no-files-found: error
 
   bench-smoke:
     runs-on: ubuntu-latest
@@ -48,3 +82,13 @@ jobs:
         with:
           go-version-file: go.mod
       - run: go test -run '^$' -bench . -benchtime 1x ./...
+
+  minimum-go:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: '1.24.0'
+      - run: go build -mod=readonly ./...
+      - run: go test -mod=readonly -count=1 ./...

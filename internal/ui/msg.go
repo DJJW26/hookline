@@ -13,6 +13,8 @@ import (
 
 // deliveriesDoneMsg is sent when the events channel closes.
 type deliveriesDoneMsg struct{}
+
+type listenerStoppedMsg struct{ err error }
 type captureBatch struct {
 	events []CaptureEvent
 	closed bool
@@ -26,23 +28,20 @@ type replayResultMsg struct {
 	target     string
 	res        replay.Result
 	err        error
+	at         time.Time
 	resigned   string
 	edit       *pendingEdit
 	job        uint64
 	generation uint64
 }
 
-// editorDoneMsg carries an edited payload and the revision of its editor.
+// editorDoneMsg carries the edited body or headers and the revision of its editor.
 type editorDoneMsg struct {
 	d        delivery.Delivery
 	body     []byte
+	headers  map[string][]string
 	err      error
 	revision uint64
-}
-
-type diffPreparedMsg struct {
-	draft *pendingEdit
-	diff  preparedDiff
 }
 
 // toastExpiredMsg identifies the status-line toast whose timer expired.
@@ -96,18 +95,21 @@ const (
 	modeTarget             // typing a replay target
 	modeDiff               // reviewing an edited payload before resending
 	modeConfirm            // confirming a destructive action
-	modeReplayConfirm      // confirming one specific remote send
+	modeReplayConfirm      // confirming a remote replay or a batch
 	modeHelp               // help overlay
 	modeFixturePath        // confirming a reviewed fixture file path
 	modeSettings
 	modeBodyEditor
 	modeDiscardDraft
+	modeMethodPicker
+	modeJSONPointer // copying a value from the captured JSON body
 )
 
 // pendingEdit holds an edited delivery awaiting confirmation in modeDiff.
 type pendingEdit struct {
 	orig        delivery.Delivery
 	next        delivery.Delivery
+	headerDiff  []diffLine
 	scroll      int
 	reviewWidth int
 	reviewLines []string
@@ -119,6 +121,8 @@ type pendingEdit struct {
 // pendingReplay binds confirmation to the captured request and target.
 type pendingReplay struct {
 	delivery delivery.Delivery
+	prepared *replay.PreparedRequest
+	batch    *replayBatch
 	target   string
 	edit     *pendingEdit
 	provider string

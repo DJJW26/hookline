@@ -7,60 +7,169 @@ import (
 	"strings"
 
 	"github.com/charmbracelet/bubbles/cursor"
-	"github.com/charmbracelet/bubbles/help"
 	"github.com/charmbracelet/bubbles/key"
 	"github.com/charmbracelet/bubbles/textinput"
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
 
+	"github.com/DJJW26/hookline/internal/config"
 	"github.com/DJJW26/hookline/internal/sign"
 	"github.com/DJJW26/hookline/internal/style"
 )
 
-// RuntimeSettings describes the active listener and the startup theme.
-// SetStatus changes only the running listener.
+// RuntimeSettings describes the initial listener and palette.
 type RuntimeSettings struct {
-	Theme     string
-	AutoTheme style.Theme
-	Bind      string
-	Port      int
-	Status    int
-	SetStatus func(int) error
+	Theme      string
+	AutoTheme  style.Theme
+	Bind       string
+	Port       int
+	Status     int
+	Forwarding bool
+}
+
+type settingsValues struct {
+	Theme, SignProvider, SignSecret string
+	Status                          int
+	ReduceMotion                    bool
 }
 
 type settingsScreen int
 
 const (
 	settingsMenu settingsScreen = iota
-	settingsTheme
-	settingsStatus
-	settingsProvider
+	settingsChoice
+	settingsText
 	settingsSecret
 )
 
 type settingsModel struct {
 	screen        settingsScreen
+	entry         *setting
 	selected      int
 	menuOffset    int
 	choices       []string
 	originalTheme style.Theme
 	input         textinput.Model
 	errorText     string
+	saving        func() tea.Cmd
+}
+
+type setting struct {
+	binding key.Binding
+	label   string
+	value   func(*Model) string
+	action  func(*Model) tea.Cmd
+	choice  *settingsChoiceEditor
+	text    *settingsTextEditor
+}
+
+type settingsChoiceEditor struct {
+	title   string
+	choices func() []string
+	current func(*Model) string
+	preview func(*Model, string) error
+	apply   func(*Model, string) tea.Cmd
+}
+
+type settingsTextEditor struct {
+	hint, prompt string
+	limit        int
+	current      func(*Model) string
+	available    func(*Model) bool
+	apply        func(*Model, string) tea.Cmd
+}
+
+var settingsEntries = []setting{
+	{
+		binding: scopedBinding(keySettings, "target"),
+		label:   "Replay target",
+		value: func(m *Model) string {
+			if m.target == "" {
+				return "unset"
+			}
+			return style.EscapeInline(m.target)
+		},
+		action: func(m *Model) tea.Cmd {
+			m.settings = nil
+			m.mode = m.returnMode()
+			m.openTarget()
+			return nil
+		},
+	},
+	{
+		binding: key.NewBinding(key.WithKeys("h"), key.WithHelp("h", "theme")),
+		label:   "Theme",
+		value:   (*Model).settingsThemeID,
+		choice: &settingsChoiceEditor{
+			title:   "Theme preview",
+			choices: func() []string { return append([]string{"auto"}, style.IDs()...) },
+			current: (*Model).settingsThemeID,
+			preview: (*Model).previewSettingsTheme,
+			apply: func(m *Model, theme string) tea.Cmd {
+				return m.saveSetting(config.Preferences{Theme: &theme}, func() tea.Cmd {
+					m.runtime.Theme = theme
+					return m.showToast(toastGood, "", "theme set to "+theme)
+				})
+			},
+		},
+	},
+	{
+		binding: key.NewBinding(key.WithKeys("s"), key.WithHelp("s", "status")),
+		label:   "Capture response",
+		value: func(m *Model) string {
+			if m.cfg.Runtime.Forwarding {
+				return "from forwarding target"
+			}
+			code := m.runtime.Status
+			if code <= 0 {
+				return "unavailable"
+			}
+			return strings.TrimSpace(fmt.Sprintf("%d %s", code, http.StatusText(code)))
+		},
+		text: &settingsTextEditor{
+			hint: "Applied to new requests.", prompt: "Status ", limit: 3,
+			current: func(m *Model) string { return strconv.Itoa(m.runtime.Status) },
+			available: func(m *Model) bool {
+				return !m.cfg.Runtime.Forwarding && (m.cfg.SetStatus != nil || m.cfg.SaveSettings != nil)
+			},
+			apply: (*Model).applyCaptureStatus,
+		},
+	},
+	{
+		binding: key.NewBinding(key.WithKeys("g"), key.WithHelp("g", "signer")),
+		label:   "Re-sign replay",
+		value:   (*Model).settingsSigner,
+		choice: &settingsChoiceEditor{
+			title:   "Replay signer",
+			choices: func() []string { return append([]string{""}, sign.Supported()...) },
+			current: func(m *Model) string { return m.runtime.SignProvider },
+			apply:   (*Model).chooseSettingsSigner,
+		},
+	},
+	{
+		binding: key.NewBinding(key.WithKeys("m"), key.WithHelp("m", "motion")),
+		label:   "Reduced motion",
+		value: func(m *Model) string {
+			if m.runtime.ReduceMotion {
+				return "on"
+			}
+			return "off"
+		},
+		action: func(m *Model) tea.Cmd {
+			reduce := !m.runtime.ReduceMotion
+			return m.saveSetting(config.Preferences{ReduceMotion: &reduce}, func() tea.Cmd {
+				m.runtime.ReduceMotion = reduce
+				return nil
+			})
+		},
+	},
 }
 
 var (
-	settingsTargetKey = key.NewBinding(key.WithKeys("t"), key.WithHelp("t", "target"))
-	settingsThemeKey  = key.NewBinding(key.WithKeys("h"), key.WithHelp("h", "theme"))
-	settingsStatusKey = key.NewBinding(key.WithKeys("s"), key.WithHelp("s", "status"))
-	settingsSignerKey = key.NewBinding(key.WithKeys("g"), key.WithHelp("g", "signer"))
-	settingsMotionKey = key.NewBinding(key.WithKeys("m"), key.WithHelp("m", "motion"))
-	settingsPrevKey   = key.NewBinding(key.WithKeys("up", "k"))
-	settingsNextKey   = key.NewBinding(key.WithKeys("down", "j"))
-	settingsChooseKey = key.NewBinding(key.WithKeys("up", "down", "j", "k"), key.WithHelp("↑/↓", "choose"))
 	settingsNumberKey = key.NewBinding(key.WithKeys("0", "1", "2", "3", "4", "5"), key.WithHelp("number", "pick"))
-	settingsEnterKey  = key.NewBinding(key.WithKeys("enter"), key.WithHelp("enter", "apply"))
-	settingsCloseKey  = key.NewBinding(key.WithKeys("esc", ","), key.WithHelp("esc", "close"))
-	settingsBackKey   = key.NewBinding(key.WithKeys("esc"), key.WithHelp("esc", "back"))
+	settingsEnterKey  = settingsKeyHint("submit", "apply")
+	settingsCloseKey  = settingsKeyHint("back", "close")
+	settingsBackKey   = scopedBinding(keySettings, "back")
 )
 
 func (m *Model) openSettings() {
@@ -70,66 +179,53 @@ func (m *Model) openSettings() {
 
 func (m *Model) updateSettings(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	s := m.settings
-	if msg.Type == tea.KeyCtrlC {
+	shortcut := matchKey(keySettings, msg.String())
+	if shortcut.id == "abort" {
 		return m, tea.Quit
 	}
-	if msg.Type == tea.KeyEsc {
+	if s.saving != nil {
+		return m, nil
+	}
+	switch shortcut.id {
+	case "back":
 		switch s.screen {
 		case settingsMenu:
 			m.settings = nil
 			m.mode = m.returnMode()
-		case settingsTheme:
-			m.applySettingsTheme(s.originalTheme)
-			s.showMenu()
 		case settingsSecret:
 			s.input = textinput.Model{}
-			s.screen = settingsProvider
+			s.screen = settingsChoice
 			s.errorText = ""
 		default:
+			m.restoreSettingsPreview()
 			s.showMenu()
 		}
 		return m, nil
 	}
 	switch s.screen {
 	case settingsMenu:
-		switch {
-		case key.Matches(msg, settingsPrevKey):
-			s.menuOffset = max(0, min(s.menuOffset, m.settingsMenuEnd())-1)
-		case key.Matches(msg, settingsNextKey):
-			s.menuOffset = min(s.menuOffset+1, m.settingsMenuEnd())
-		case key.Matches(msg, settingsCloseKey):
+		switch shortcut.id {
+		case "move":
+			end := m.settingsMenuEnd()
+			s.menuOffset = min(end, max(0, min(s.menuOffset, end)+shortcut.direction()))
+		case "settings":
 			m.settings = nil
 			m.mode = m.returnMode()
-		case key.Matches(msg, settingsTargetKey):
-			m.settings = nil
-			m.mode = m.returnMode()
-			return m.updateNormal(msg)
-		case key.Matches(msg, settingsThemeKey):
-			s.screen = settingsTheme
-			s.choices = append([]string{"auto"}, style.IDs()...)
-			s.selected = settingIndex(s.choices, m.settingsThemeID())
-			s.originalTheme = m.theme
-		case key.Matches(msg, settingsStatusKey):
-			if m.cfg.Runtime.SetStatus == nil {
-				return m, m.showToast(toastWarn, "", "capture listener is unavailable")
+		default:
+			for i := range settingsEntries {
+				entry := &settingsEntries[i]
+				if key.Matches(msg, entry.binding) {
+					return m, m.openSetting(entry)
+				}
 			}
-			s.screen = settingsStatus
-			s.input = settingsInput("Status ", strconv.Itoa(m.cfg.Runtime.Status))
-			s.input.CharLimit = 3
-		case key.Matches(msg, settingsSignerKey):
-			s.screen = settingsProvider
-			s.choices = append([]string{""}, sign.Supported()...)
-			s.selected = settingIndex(s.choices, m.cfg.SignProvider)
-		case key.Matches(msg, settingsMotionKey):
-			m.cfg.ReduceMotion = !m.cfg.ReduceMotion
 		}
-	case settingsTheme, settingsProvider:
-		return m.updateSettingsChoice(msg)
-	case settingsStatus, settingsSecret:
-		if key.Matches(msg, settingsEnterKey) {
-			return m.commitSettingsInput()
-		}
+	case settingsChoice:
+		return m, m.updateSettingsChoice(msg, shortcut)
+	case settingsText, settingsSecret:
 		s.errorText = ""
+		if shortcut.id == "submit" {
+			return m, m.commitSettingsInput()
+		}
 		var cmd tea.Cmd
 		s.input.Width = settingsInputWidth(min(m.width-2, 64), s.input.Prompt)
 		s.input, cmd = s.input.Update(msg)
@@ -138,86 +234,159 @@ func (m *Model) updateSettings(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	return m, nil
 }
 
-func (m *Model) updateSettingsChoice(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
+func (m *Model) openSetting(entry *setting) tea.Cmd {
 	s := m.settings
-	old := s.selected
-	switch {
-	case key.Matches(msg, settingsPrevKey):
-		s.selected = max(0, old-1)
-	case key.Matches(msg, settingsNextKey):
-		s.selected = min(len(s.choices)-1, old+1)
-	case key.Matches(msg, settingsEnterKey):
-		return m.commitSettingsChoice()
-	default:
-		if n, err := strconv.Atoi(msg.String()); err == nil && n >= 0 && n < len(s.choices) {
-			s.selected = n
-			return m.commitSettingsChoice()
-		}
+	s.errorText = ""
+	if entry.action != nil {
+		return entry.action(m)
 	}
-	if s.screen == settingsTheme && s.selected != old {
-		if err := m.previewSettingsTheme(s.choices[s.selected]); err != nil {
-			s.errorText = err.Error()
-		}
+	if entry.choice != nil {
+		s.entry, s.screen = entry, settingsChoice
+		s.choices = entry.choice.choices()
+		s.selected = settingIndex(s.choices, entry.choice.current(m))
+		s.originalTheme = m.theme
+		return nil
 	}
-	return m, nil
+	editor := entry.text
+	if !editor.available(m) {
+		return m.showToast(toastWarn, "", "capture response status is unavailable in this session")
+	}
+	s.entry, s.screen = entry, settingsText
+	s.input = settingsInput(editor.prompt, editor.current(m))
+	s.input.CharLimit = editor.limit
+	return nil
 }
 
-func (m *Model) commitSettingsChoice() (tea.Model, tea.Cmd) {
+func (m *Model) updateSettingsChoice(msg tea.KeyMsg, shortcut matchedKey) tea.Cmd {
 	s := m.settings
-	choice := s.choices[s.selected]
-	if s.screen == settingsTheme {
-		if err := m.previewSettingsTheme(choice); err != nil {
-			s.errorText = err.Error()
-			return m, nil
+	s.errorText = ""
+	commit := shortcut.id == "submit"
+	switch shortcut.id {
+	case "move":
+		s.selected = min(len(s.choices)-1, max(0, s.selected+shortcut.direction()))
+	default:
+		if n, err := strconv.Atoi(msg.String()); err == nil && n >= 0 && n < len(s.choices) {
+			s.selected, commit = n, true
 		}
-		m.cfg.Runtime.Theme = choice
-		s.showMenu()
-		return m, m.showToast(toastGood, "", "theme set to "+choice)
 	}
-	if choice == "" {
-		m.cfg.SignProvider, m.cfg.SignSecret = "", ""
-		m.pendingReplay = nil
-		s.showMenu()
-		return m, m.showToast(toastNeutral, "", "re-signing off")
+	choice := s.choices[s.selected]
+	if preview := s.entry.choice.preview; preview != nil && (commit || shortcut.id == "move") {
+		if err := preview(m, choice); err != nil {
+			s.errorText = err.Error()
+			return nil
+		}
+	}
+	if commit {
+		return s.entry.choice.apply(m, choice)
+	}
+	return nil
+}
+
+func (m *Model) restoreSettingsPreview() {
+	s := m.settings
+	if s.screen == settingsChoice && s.entry.choice.preview != nil {
+		m.applySettingsTheme(s.originalTheme)
+	}
+}
+
+func (m *Model) chooseSettingsSigner(provider string) tea.Cmd {
+	s := m.settings
+	if provider == "" {
+		return m.applySettingsSigner("", "")
 	}
 	s.screen = settingsSecret
 	s.input = settingsInput("Test secret ", "")
 	s.input.EchoMode = textinput.EchoPassword
 	s.input.EchoCharacter = '*'
 	s.input.CharLimit = 4096
-	return m, nil
+	return nil
 }
 
-func (m *Model) commitSettingsInput() (tea.Model, tea.Cmd) {
+func (m *Model) commitSettingsInput() tea.Cmd {
 	s := m.settings
+	value := s.input.Value()
 	if s.screen == settingsSecret {
-		secret := s.input.Value()
-		if secret == "" {
+		if value == "" {
 			s.errorText = "Enter a test signing secret."
-			return m, nil
+			return nil
 		}
-		provider := s.choices[s.selected]
-		m.cfg.SignProvider, m.cfg.SignSecret = provider, secret
-		m.pendingReplay = nil
-		s.showMenu()
-		return m, m.showToast(toastGood, "", "re-signing with "+provider)
+		return m.applySettingsSigner(s.choices[s.selected], value)
 	}
-	code, err := strconv.Atoi(s.input.Value())
+	return s.entry.text.apply(m, value)
+}
+
+func (m *Model) applySettingsSigner(provider, secret string) tea.Cmd {
+	return m.saveSetting(config.Preferences{Sign: &provider}, func() tea.Cmd {
+		m.runtime.SignProvider, m.runtime.SignSecret = provider, secret
+		m.pendingReplay = nil
+		if provider == "" {
+			return m.showToast(toastNeutral, "", "re-signing off")
+		}
+		return m.showToast(toastGood, "", "re-signing with "+provider)
+	})
+}
+
+func (m *Model) applyCaptureStatus(value string) tea.Cmd {
+	s := m.settings
+	code, err := strconv.Atoi(value)
 	if err != nil || code < 200 || code > 599 {
 		s.errorText = "Enter an HTTP status from 200 to 599."
-		return m, nil
+		return nil
 	}
-	if err := m.cfg.Runtime.SetStatus(code); err != nil {
-		s.errorText = "Capture response update failed."
-		return m, nil
+	if m.cfg.SaveSettings == nil {
+		if err := m.cfg.SetStatus(code); err != nil {
+			s.errorText = "Capture response update failed."
+			return nil
+		}
 	}
-	m.cfg.Runtime.Status = code
+	return m.saveSetting(config.Preferences{Status: &code}, func() tea.Cmd {
+		m.runtime.Status = code
+		return m.showToast(toastGood, "", fmt.Sprintf("capture response set to %d", code))
+	})
+}
+
+type settingsSavedMsg struct{ err error }
+
+func (m *Model) saveSetting(change config.Preferences, apply func() tea.Cmd) tea.Cmd {
+	s := m.settings
+	s.saving = apply
+	save := m.cfg.SaveSettings
+	if save == nil {
+		return m.finishSettingsSave(settingsSavedMsg{})
+	}
+	m.toast = nil
+	return func() tea.Msg { return settingsSavedMsg{err: save(change)} }
+}
+
+func (m *Model) finishSettingsSave(msg settingsSavedMsg) tea.Cmd {
+	s := m.settings
+	if s == nil || s.saving == nil {
+		return nil
+	}
+	apply := s.saving
+	s.saving = nil
+	if msg.err != nil {
+		m.restoreSettingsPreview()
+		s.errorText = "Could not save setting: " + style.EscapeInline(msg.err.Error())
+		return m.showToast(toastBad, "settings save failed", msg.err.Error())
+	}
 	s.showMenu()
-	return m, m.showToast(toastGood, "", fmt.Sprintf("capture response set to %d", code))
+	return apply()
+}
+
+func (m *Model) settingsSigner() string {
+	if m.runtime.SignProvider == "" {
+		return "off"
+	}
+	secret := "secret missing"
+	if m.runtime.SignSecret != "" {
+		secret = "secret set"
+	}
+	return m.runtime.SignProvider + " · " + secret
 }
 
 func (m *Model) settingsThemeID() string {
-	if id := m.cfg.Runtime.Theme; id != "" {
+	if id := m.runtime.Theme; id != "" {
 		return id
 	}
 	return "auto"
@@ -284,7 +453,7 @@ func (m *Model) settingsView(width, height int) string {
 		switch s.screen {
 		case settingsMenu:
 			lines = lines[min(s.menuOffset, end):]
-		case settingsTheme, settingsProvider:
+		case settingsChoice:
 			lines = lines[min(max(0, s.selected-visible+1), end):]
 		}
 	}
@@ -308,39 +477,13 @@ func (m *Model) settingsContent(width int) (string, []string) {
 	s := m.settings
 	switch s.screen {
 	case settingsMenu:
-		target := "unset"
-		if m.target != "" {
-			target = style.EscapeInline(m.target)
+		lines := make([]string, 0, len(settingsEntries)+1)
+		for _, entry := range settingsEntries {
+			lines = append(lines, fmt.Sprintf("%s  %-17s %s", entry.binding.Help().Key, entry.label, entry.value(m)))
 		}
-		provider := "off"
-		if m.cfg.SignProvider != "" {
-			secret := "secret missing"
-			if m.cfg.SignSecret != "" {
-				secret = "secret set"
-			}
-			provider = m.cfg.SignProvider + " · " + secret
-		}
-		status := "unavailable"
-		if code := m.cfg.Runtime.Status; code > 0 {
-			status = strings.TrimSpace(fmt.Sprintf("%d %s", code, http.StatusText(code)))
-		}
-		motion := "off"
-		if m.cfg.ReduceMotion {
-			motion = "on"
-		}
-		return "Runtime settings", []string{
-			"t  Replay target     " + target,
-			"h  Theme             " + m.settingsThemeID(),
-			"s  Capture response  " + status,
-			"g  Re-sign replay    " + provider,
-			"m  Reduced motion    " + motion,
-			m.st.StatusDim.Render(fmt.Sprintf("Listen address %s  ·  Port %d  (read-only)", style.EscapeInline(m.cfg.Runtime.Bind), m.cfg.Runtime.Port)),
-		}
-	case settingsTheme, settingsProvider:
-		title := "Theme preview"
-		if s.screen == settingsProvider {
-			title = "Replay signer"
-		}
+		lines = append(lines, m.st.StatusDim.Render(fmt.Sprintf("Listen address %s  ·  Port %d  (read-only)", style.EscapeInline(m.cfg.Runtime.Bind), m.cfg.Runtime.Port)))
+		return "Runtime settings", lines
+	case settingsChoice:
 		lines := make([]string, 0, len(s.choices)+1)
 		for i, name := range s.choices {
 			if name == "" {
@@ -355,7 +498,7 @@ func (m *Model) settingsContent(width int) (string, []string) {
 		if s.errorText != "" {
 			lines = append(lines, m.st.ToastBad.Render(s.errorText))
 		}
-		return title, lines
+		return s.entry.choice.title, lines
 	default:
 		input := s.input
 		input.Width = settingsInputWidth(width, input.Prompt)
@@ -363,10 +506,12 @@ func (m *Model) settingsContent(width int) (string, []string) {
 		input.PromptStyle = m.st.InputLabel
 		input.TextStyle = m.st.InputText
 		input.Cursor.Style = m.st.InputCursor
-		title, hint := "Capture response", "Applied to new requests in this session."
+		var title, hint string
 		if s.screen == settingsSecret {
 			title = "Test secret · " + s.choices[s.selected]
 			hint = "Secret stays in memory for this session."
+		} else {
+			title, hint = s.entry.label, s.entry.text.hint
 		}
 		info := m.st.StatusDim.Render(hint)
 		if s.errorText != "" {
@@ -380,22 +525,34 @@ func settingsInputWidth(width int, prompt string) int {
 	return max(1, width-lipgloss.Width(prompt)-1)
 }
 
-func (m *Model) settingsHints() string {
+func settingsKeyHint(id, description string) key.Binding {
+	b := scopedBinding(keySettings, id)
+	b.SetHelp(b.Help().Key, description)
+	return b
+}
+
+func (m *Model) settingsHints(hints *screenHints) {
+	if m.settings == nil {
+		return
+	}
+	if m.settings.saving != nil {
+		hints.text = m.st.Status.Render("Saving settings…")
+		return
+	}
 	var bindings []key.Binding
 	switch m.settings.screen {
 	case settingsMenu:
-		bindings = []key.Binding{settingsCloseKey, settingsTargetKey, settingsThemeKey, settingsStatusKey, settingsSignerKey, settingsMotionKey}
+		bindings = []key.Binding{settingsCloseKey}
 		if m.settingsMenuEnd() > 0 {
-			bindings = append([]key.Binding{settingsCloseKey, binding("↑/↓", "scroll", "up", "down")}, bindings[1:]...)
+			bindings = append(bindings, settingsKeyHint("move", "scroll"))
 		}
-	case settingsTheme, settingsProvider:
-		bindings = []key.Binding{settingsBackKey, settingsChooseKey, settingsEnterKey, settingsNumberKey}
+		for _, entry := range settingsEntries {
+			bindings = append(bindings, entry.binding)
+		}
+	case settingsChoice:
+		bindings = []key.Binding{settingsBackKey, settingsKeyHint("move", "choose"), settingsEnterKey, settingsNumberKey}
 	default:
 		bindings = []key.Binding{settingsEnterKey, settingsBackKey}
 	}
-	h := help.New()
-	h.Width = m.width
-	h.Styles.ShortKey = m.st.StatusKey
-	h.Styles.ShortDesc = m.st.Status
-	return h.ShortHelpView(bindings)
+	hints.bindings = bindings
 }

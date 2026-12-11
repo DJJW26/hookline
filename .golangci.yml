@@ -1,0 +1,38 @@
+version: "2"
+
+linters:
+  default: none
+  enable:
+    - staticcheck
+    - ineffassign
+    - errcheck
+    - gosec
+    - bodyclose
+    - misspell
+    - unparam
+  exclusions:
+    rules:
+      # Tests check the operation under test and use best-effort teardown.
+      - path: '_test\.go$'
+        linters: [errcheck]
+        source: '^\s*(defer\s+\w+\.(Close|Stop)\(|defer\s+resp\.Body\.Close\(|resp\.Body\.Close\(|io\.Copy\(io\.Discard, resp\.Body\))'
+      - path: '_test\.go$'
+        linters: [gosec]
+        text: 'G104:'
+        source: '^\s*(resp\.Body\.Close\(|io\.Copy\(io\.Discard, resp\.Body\))'
+      # These tests read local fixtures and files created by the test.
+      - path: '_test\.go$'
+        linters: [gosec]
+        text: 'G304:'
+      # Signature vectors use synthetic secrets.
+      - path: '(sign|signing)_test\.go$'
+        linters: [gosec]
+        text: 'G101:'
+      # These tests deliberately create files with specific permission bits.
+      - path: 'internal/store/permissions_test\.go$'
+        linters: [gosec]
+        text: 'G302:'
+
+issues:
+  max-issues-per-linter: 0
+  max-same-issues: 0

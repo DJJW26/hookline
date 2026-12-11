@@ -98,12 +98,16 @@ func escapeControls(src string, keepNewlines bool) string {
 	start := 0
 	for i := 0; i < len(src); {
 		r, size := utf8.DecodeRuneInString(src[i:])
-		if (unicode.IsControl(r) && (!keepNewlines || r != '\n')) || r == utf8.RuneError && size == 1 {
+		if (unicode.IsControl(r) && (!keepNewlines || r != '\n')) || unicode.Is(unicode.Bidi_Control, r) || r == utf8.RuneError && size == 1 {
 			b.WriteString(src[start:i])
 			if r == utf8.RuneError {
 				r = rune(src[i])
 			}
-			fmt.Fprintf(&b, "\\x%02x", r)
+			if r > 0xff {
+				fmt.Fprintf(&b, "\\u%04x", r)
+			} else {
+				fmt.Fprintf(&b, "\\x%02x", r)
+			}
 			start = i + size
 		}
 		i += size
@@ -255,10 +259,27 @@ func wrap(s string, width int) string {
 		return s
 	}
 	wrapped := ansi.Wrap(s, width, "")
+	rows := strings.Split(wrapped, "\n")
+	hardWrapped := false
+	for i, row := range rows {
+		if len(row) > width && ansi.StringWidth(row) > width {
+			rows[i] = ansi.Hardwrap(row, width, true)
+			hardWrapped = true
+		}
+	}
+	if hardWrapped {
+		rows = strings.Split(strings.Join(rows, "\n"), "\n")
+		// A single wide grapheme may still exceed a one-cell pane.
+		for i, row := range rows {
+			if len(row) > width && ansi.StringWidth(row) > width {
+				rows[i] = ansi.Truncate(row, width, GlyphEllipsis)
+			}
+		}
+		wrapped = strings.Join(rows, "\n")
+	}
 	if !strings.Contains(wrapped, "\x1b[") || !strings.Contains(wrapped, "\n") {
 		return wrapped
 	}
-	rows := strings.Split(wrapped, "\n")
 	var active string
 	for i, row := range rows {
 		prefix := active

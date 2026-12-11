@@ -24,11 +24,8 @@ import (
 func (m *Model) openEditor(d delivery.Delivery) tea.Cmd {
 	m.editorRevision++
 	revision := m.editorRevision
-	ext := ".txt"
-	if d.Kind() == delivery.KindJSON {
-		ext = ".json"
-	}
-	return editFile(d.Body, ext, 0, func(body []byte, err error) tea.Msg {
+	ext := rendererFor(d.Kind()).ext
+	return editFile(d.Body, ext, maxDiffBytes, func(body []byte, err error) tea.Msg {
 		return editorDoneMsg{d: d, body: body, err: err, revision: revision}
 	})
 }
@@ -41,7 +38,7 @@ func editFile(body []byte, ext string, limit int64, done func([]byte, error) tea
 	if err != nil {
 		return failure(err)
 	}
-	process := &editorProcess{Cmd: exec.Command(fields[0], fields[1:]...), body: body, extension: ext}
+	process := &editorProcess{Cmd: exec.Command(fields[0], fields[1:]...), body: body, extension: ext} // #nosec G204 -- The editor command comes from local configuration and runs without a shell.
 	// Prepare the input once Bubble Tea has handed off the terminal. No
 	// temp file is left waiting if the command never gets to run.
 	return tea.Exec(process, func(err error) tea.Msg {
@@ -83,16 +80,16 @@ func (p *editorProcess) Run() error {
 
 func readEditedFile(path string, limit int64) ([]byte, error) {
 	if limit == 0 {
-		return os.ReadFile(path)
+		return os.ReadFile(path) // #nosec G304 -- The editor reads back its own temporary file.
 	}
-	file, err := os.Open(path)
+	file, err := os.Open(path) // #nosec G304 -- The editor reads back its own temporary file.
 	if err != nil {
 		return nil, err
 	}
-	defer file.Close()
+	defer func() { _ = file.Close() }() // Read-only input.
 	edited, err := io.ReadAll(io.LimitReader(file, limit+1))
 	if int64(len(edited)) > limit {
-		return nil, errors.New("edited fixture exceeds the file size limit")
+		return nil, errors.New("edited file exceeds the file size limit")
 	}
 	return edited, err
 }

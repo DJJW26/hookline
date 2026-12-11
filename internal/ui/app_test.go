@@ -1,6 +1,7 @@
 package ui
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"net/http"
@@ -16,6 +17,7 @@ import (
 	"github.com/muesli/termenv"
 
 	"github.com/DJJW26/hookline/internal/delivery"
+	"github.com/DJJW26/hookline/internal/replay"
 	"github.com/DJJW26/hookline/internal/style"
 )
 
@@ -52,12 +54,15 @@ func newTestApp(t *testing.T, initial []delivery.Delivery) *Model {
 	}
 	events := make(chan CaptureEvent, 8)
 	clearedFlag = false
+	engine := replay.NewEngine(1, 0)
+	t.Cleanup(engine.Close)
 	m := New(Config{
 		Version:      "test",
 		ListenURL:    "http://127.0.0.1:4040",
 		Events:       events,
 		Initial:      initial,
 		OnClear:      func() (uint64, error) { clearedFlag = true; return 0, nil },
+		Replay:       func(ctx context.Context, _ uint64, job replay.Job) replay.Outcome { return engine.Run(ctx, job) },
 		ReduceMotion: true,
 	}, style.New(theme), theme)
 	m.Update(tea.WindowSizeMsg{Width: 120, Height: 30})
@@ -113,7 +118,8 @@ func sendKey(t *testing.T, m *Model, s string) tea.Cmd {
 
 func TestCopyCurlWarnsForBinaryBody(t *testing.T) {
 	m := newTestApp(t, []delivery.Delivery{testDelivery("POST", "/hooks/binary", "a\x00b")})
-	sendKey(t, m, "c")
+	cmd := sendKey(t, m, "c")
+	m.Update(cmd())
 	if m.toast == nil || m.toast.kind != toastWarn || !strings.Contains(m.toast.text, "binary body (3 bytes)") {
 		t.Fatalf("expected a binary body warning, got %+v", m.toast)
 	}
@@ -210,7 +216,7 @@ func TestMethodFilterCycles(t *testing.T) {
 	b := testDelivery("GET", "/health", `{}`)
 	m := newTestApp(t, []delivery.Delivery{a, b})
 
-	sendKey(t, m, "f") // GET first in cycle
+	sendKey(t, m, "F") // GET first in quick cycle
 	if got := len(m.visible()); got != 1 {
 		t.Errorf("visible = %d, want 1 (GET only)", got)
 	}
@@ -486,12 +492,12 @@ func TestDiffValidationPreservesDraftWhileSettingTarget(t *testing.T) {
 	if m.mode != modeDiff || m.pending != draft {
 		t.Fatal("saving a target should return to the same draft")
 	}
-	m.cfg.SignProvider = "stripe"
+	m.runtime.SignProvider = "stripe"
 	sendKey(t, m, "s")
 	if m.mode != modeDiff || m.pending != draft || m.toast == nil || !strings.Contains(m.toast.text, "HOOKLINE_SIGN_SECRET") {
 		t.Fatal("missing secret should preserve the draft and explain the problem")
 	}
-	m.cfg.SignSecret = "test-secret"
+	m.runtime.SignSecret = "test-secret"
 	if cmd := sendKey(t, m, "s"); cmd == nil || m.mode != modeNormal || m.pending != nil {
 		t.Fatal("valid submission should schedule replay and consume the draft")
 	}
@@ -621,17 +627,6 @@ func TestInputUpdate(t *testing.T) {
 	}
 }
 
-func TestTabNumber(t *testing.T) {
-	for s, want := range map[string]int{"1": 1, "4": 4} {
-		if got, ok := tabNumber(s); !ok || got != want {
-			t.Errorf("tabNumber(%q) = %d,%v", s, got, ok)
-		}
-	}
-	if _, ok := tabNumber("9"); ok {
-		t.Error("tabNumber(9) should not match")
-	}
-}
-
 func TestDetailTabSwitching(t *testing.T) {
 	in := testDelivery("POST", "/p", `{"a":1}`)
 	in.Headers["X-Tag"] = []string{"secret"}
@@ -663,7 +658,7 @@ func TestFilterAfterDeepScrollDoesNotBlankList(t *testing.T) {
 	}
 	m := newTestApp(t, initial)
 	sendKey(t, m, "G") // jump to bottom
-	sendKey(t, m, "f") // GET filter → zero matches in a POST-only list
+	sendKey(t, m, "F") // GET filter → zero matches in a POST-only list
 	view := m.View()
 	if !strings.Contains(view, "no deliveries match") {
 		t.Error("empty filtered list should render the no-match state, not a blank pane")
@@ -725,8 +720,7 @@ func TestClickSelectsRowInListPaneOnly(t *testing.T) {
 func TestCopyEmitsOSC52ViaView(t *testing.T) {
 	m := newTestApp(t, []delivery.Delivery{testDelivery("POST", "/p", `{"x":1}`)})
 	cmd := sendKey(t, m, "c")
-	msg := cmd() // produces oscMsg
-	model, _ := m.Update(msg)
+	model, _ := m.Update(cmd()) // applies the token-checked export
 	m2 := model.(*Model)
 	view := m2.View()
 	if !strings.Contains(view, "\x1b]52;c;") {

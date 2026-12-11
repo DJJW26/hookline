@@ -31,6 +31,7 @@ type listState struct {
 	filter    string // "" or a live filter description
 	listenURL string
 	replays   map[string]int // delivery ID → last replay status, for row badges
+	outcomes  map[string]replayInfo
 	unsaved   map[string]bool
 }
 
@@ -173,7 +174,8 @@ func (l *listModel) View(st style.Styles, s listState, w, h int, focused bool) s
 		end := min(offset+contentH, len(s.items))
 		for i := offset; i < end; i++ {
 			d := s.items[i]
-			rows = append(rows, renderRow(st, d, i == sel, focused, l.unread[d.ID], s.unsaved[d.ID], s.replays[d.ID], inner))
+			replayStatus, failure := s.replays[d.ID], s.outcomes[d.ID].batchFailure
+			rows = append(rows, renderRow(st, d, i == sel, focused, l.unread[d.ID], s.unsaved[d.ID], replayStatus, failure, inner))
 		}
 	}
 	return renderPanelRows(st, panel, rows, inner, h-2)
@@ -187,8 +189,8 @@ func listNote(s listState) string {
 	return strings.Join(parts, " · ")
 }
 
-func renderRow(st style.Styles, d *delivery.Delivery, selected, focused, isNew, unsaved bool, replayStatus int, width int) string {
-	row := renderRowContent(st, d, isNew, unsaved, replayStatus, width)
+func renderRow(st style.Styles, d *delivery.Delivery, selected, focused, isNew, unsaved bool, replayStatus int, failure string, width int) string {
+	row := renderRowContent(st, d, isNew, unsaved, replayStatus, failure, width)
 	if selected {
 		row = ">" + strings.TrimPrefix(row, " ")
 		row = st.FillSelection(row, focused)
@@ -227,7 +229,7 @@ func padCell(st style.Styles, content string, width int) string {
 	return content + strings.Repeat(" ", max(0, width-lipgloss.Width(content)))
 }
 
-func renderRowContent(st style.Styles, d *delivery.Delivery, isNew, unsaved bool, replayStatus int, width int) string {
+func renderRowContent(st style.Styles, d *delivery.Delivery, isNew, unsaved bool, replayStatus int, failure string, width int) string {
 	c := columnsFor(width)
 	markCol := " "
 	if isNew {
@@ -245,8 +247,19 @@ func renderRowContent(st style.Styles, d *delivery.Delivery, isNew, unsaved bool
 	path := style.EscapeInline(d.URL())
 	row += padCell(st, path, c.route)
 	meta := st.RowDim.Render(" —")
-	if replayStatus != 0 {
-		meta = st.StatusStyle(replayStatus).Render(fmt.Sprintf("[%d]", replayStatus))
+	switch failure {
+	case "":
+		if replayStatus != 0 {
+			meta = st.StatusStyle(replayStatus).Render(fmt.Sprintf("[%d]", replayStatus))
+		}
+	case "not sent":
+		meta = st.RowDim.Render("[SKIP]")
+	case "canceled":
+		meta = st.ToastWarn.Render("[STOP]")
+	case "timed out":
+		meta = st.ToastWarn.Render("[TIME]")
+	default:
+		meta = st.ToastBad.Render("[ERR]")
 	}
 	return row + padCell(st, meta, c.replay)
 }

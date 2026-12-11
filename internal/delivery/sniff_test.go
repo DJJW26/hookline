@@ -8,7 +8,8 @@ import (
 	"testing"
 )
 
-func TestProbeKindEdgeCases(t *testing.T) {
+func TestKindEdgeCases(t *testing.T) {
+	t.Parallel()
 	tests := []struct {
 		name string
 		body string
@@ -51,7 +52,8 @@ func TestProbeKindEdgeCases(t *testing.T) {
 	}
 }
 
-func TestProbeURLSizeContentType(t *testing.T) {
+func TestURLSizeContentType(t *testing.T) {
+	t.Parallel()
 	d := Delivery{Path: "/p", Query: "q=1"}
 	if got := d.URL(); got != "/p?q=1" {
 		t.Errorf("URL() = %q, want /p?q=1", got)
@@ -81,7 +83,8 @@ func TestProbeURLSizeContentType(t *testing.T) {
 	}
 }
 
-func TestProbeNewID(t *testing.T) {
+func TestNewID(t *testing.T) {
+	t.Parallel()
 	idRe := regexp.MustCompile(`^[0-9]{13}-[0-9a-f]{12}$`)
 	seen := make(map[string]bool, 1000)
 	for i := 0; i < 1000; i++ {

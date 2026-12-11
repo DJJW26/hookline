@@ -42,19 +42,42 @@ func TestDoRedirectBehavior(t *testing.T) {
 	}
 }
 
-func TestDoHonorsShortContext(t *testing.T) {
+func TestDoHonorsInFlightCancellation(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	started := make(chan struct{})
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		time.Sleep(500 * time.Millisecond)
-		w.WriteHeader(200)
+		close(started)
+		select {
+		case <-r.Context().Done():
+		case <-ctx.Done():
+		}
 	}))
 	defer srv.Close()
 
-	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
-	defer cancel()
+	sendCtx, cancelSend := context.WithCancel(ctx)
+	defer cancelSend()
 	d := delivery.Delivery{Method: "GET", Path: "/slow"}
-	_, err := Do(ctx, srv.URL, d)
-	if err == nil {
-		t.Error("hanging target with short ctx should error")
+	done := make(chan error, 1)
+	go func() {
+		_, err := Do(sendCtx, srv.URL, d)
+		done <- err
+	}()
+	select {
+	case <-started:
+		cancelSend()
+	case err := <-done:
+		t.Fatalf("replay returned before the request reached the server: %v", err)
+	case <-ctx.Done():
+		t.Fatal("request did not reach the server")
+	}
+	select {
+	case err := <-done:
+		if !errors.Is(err, context.Canceled) {
+			t.Errorf("replay with canceled context = %v, want context.Canceled", err)
+		}
+	case <-ctx.Done():
+		t.Fatal("replay did not return after cancellation")
 	}
 }
 

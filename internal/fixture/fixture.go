@@ -14,6 +14,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/DJJW26/hookline/internal/delivery"
+	"github.com/DJJW26/hookline/internal/sign"
 )
 
 const (
@@ -43,10 +44,9 @@ func FromDelivery(d delivery.Delivery) (Fixture, error) {
 		Version: 1, Method: d.Method, Path: d.Path, Query: d.Query,
 		ForceQuery: d.ForceQuery, Headers: make(map[string][]string), Body: string(d.Body),
 	}
+	allowed := sign.FixtureHeaderNames("Content-Type", "X-Webhook-Version", "X-Idempotency-Key")
 	for name, values := range d.Headers {
-		switch strings.ToLower(name) {
-		case "content-type", "x-github-event", "x-github-delivery", "x-shopify-topic",
-			"x-shopify-webhook-id", "x-razorpay-event-id", "x-webhook-version", "x-idempotency-key":
+		if allowed[strings.ToLower(name)] {
 			name = http.CanonicalHeaderKey(name)
 			f.Headers[name] = append(f.Headers[name], values...)
 		}
@@ -103,10 +103,27 @@ func (f Fixture) validate() error {
 	if _, err := http.NewRequest(f.Method, "http://127.0.0.1", nil); err != nil {
 		return errors.New("fixture contains an invalid HTTP method")
 	}
+	for name, values := range f.Headers {
+		if name == "" || strings.IndexFunc(name, invalidHeaderNameRune) >= 0 {
+			return errors.New("fixture contains an invalid HTTP header name")
+		}
+		for _, value := range values {
+			if !utf8.ValidString(value) || strings.IndexFunc(value, func(r rune) bool {
+				return r < ' ' && r != '\t' || r == 0x7f
+			}) >= 0 {
+				return errors.New("fixture contains an invalid HTTP header value")
+			}
+		}
+	}
 	if len(f.Body) > maxBodyBytes || f.Delivery().IsBinaryBody() {
 		return errors.New("fixture requires a UTF-8 text body of at most 2 MiB")
 	}
 	return nil
+}
+
+func invalidHeaderNameRune(r rune) bool {
+	return (r < 'a' || r > 'z') && (r < 'A' || r > 'Z') &&
+		(r < '0' || r > '9') && !strings.ContainsRune("!#$%&'*+-.^`_|~", r)
 }
 
 func (f Fixture) Delivery() delivery.Delivery {
@@ -137,7 +154,7 @@ func (f Fixture) Save(path string) error {
 	if err != nil {
 		return err
 	}
-	file, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+	file, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600) // #nosec G304 -- The operator supplies the export path and exclusive creation prevents overwrites.
 	if err != nil {
 		return err
 	}

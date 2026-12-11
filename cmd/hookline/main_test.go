@@ -8,6 +8,8 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+
+	"github.com/DJJW26/hookline/internal/config"
 )
 
 func TestFreshWithOccupiedPortPreservesHistory(t *testing.T) {
@@ -42,42 +44,15 @@ func TestFreshWithOccupiedPortPreservesHistory(t *testing.T) {
 	}
 }
 
-func TestSaveConfigReplacesAndClearsReplayTarget(t *testing.T) {
-	dir := t.TempDir()
-	for _, want := range []string{"http://localhost:3000", "http://localhost:3001", ""} {
-		if err := saveConfig(dir, appConfig{Target: want}); err != nil {
-			t.Fatal(err)
-		}
-		if got := loadConfig(dir).Target; got != want {
-			t.Fatalf("saved target = %q, want %q", got, want)
-		}
-	}
-}
-
-func TestSaveConfigReportsFailedReplacementAndCleansTempFile(t *testing.T) {
-	dir := t.TempDir()
-	target := filepath.Join(dir, "config.json")
-	if err := os.Mkdir(target, 0o700); err != nil {
-		t.Fatal(err)
-	}
-	if err := saveConfig(dir, appConfig{Target: "http://localhost:3000"}); err == nil {
-		t.Fatal("expected replacement to fail when config.json is a directory")
-	}
-	entries, err := os.ReadDir(dir)
-	if err != nil || len(entries) != 1 || entries[0].Name() != "config.json" || !entries[0].IsDir() {
-		t.Fatalf("failed write should preserve the destination and remove the temp file: %v, %v", entries, err)
-	}
-}
-
 // --sign validation happens at startup so a typo never silently sends
 // unsigned replays; the error must name the bad value and list what is
 // supported (the same three providers the flag help advertises).
 func TestCheckSignProvider(t *testing.T) {
-	if err := checkSignProvider(""); err != nil {
+	if err := config.ValidateSignProvider(""); err != nil {
 		t.Errorf("empty --sign means no re-signing, got error: %v", err)
 	}
 	for _, p := range []string{"cashfree", "github", "razorpay", "shopify", "stripe"} {
-		if err := checkSignProvider(p); err != nil {
+		if err := config.ValidateSignProvider(p); err != nil {
 			t.Errorf("--sign %s should be accepted, got: %v", p, err)
 		}
 	}
@@ -91,7 +66,7 @@ func TestCheckSignProvider(t *testing.T) {
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			err := checkSignProvider(tc.val)
+			err := config.ValidateSignProvider(tc.val)
 			if err == nil {
 				t.Fatalf("--sign %q accepted, want flag error", tc.val)
 			}

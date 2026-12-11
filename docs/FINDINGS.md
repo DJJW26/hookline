@@ -340,3 +340,113 @@ reopened the same draft in both editors, verified the edited Cashfree
 replay at a local receiver, and scrolled a multiline body in both
 directions. The local Windows host lacked a cgo toolchain for the race
 detector.
+
+## 8. Coding-agent fixture trial
+
+The agent received a synthetic Razorpay fixture, a local test secret, and
+a loopback receiver in a temporary directory. It ran the same signed
+`hookline fixture replay --file capture.json --target "$target"
+--expect-status 204 --sign razorpay` command before and after its fix.
+Only the port changed when the receiver restarted.
+
+| Run | Hookline | Plain cURL against the same receiver code |
+|---|---|---|
+| Receiver expected the amount in rupees | Exit 1, expected HTTP 204 and got HTTP 422 | HTTP 422 |
+| Receiver expected the fixture's amount in paise | Exit 0, HTTP 204 matched | HTTP 204 |
+
+The cURL comparison used a separate body file, explicit request metadata,
+a signature computed over the exact body bytes, and an explicit HTTP 204
+assertion. Hookline read those inputs from the reviewed fixture and
+handled signing and the status assertion in one command.
+
+Hookline printed the expected and actual statuses. The agent also read
+the synthetic fixture and receiver code to diagnose the unit mismatch.
+The replay output contained no body, headers, or signing secret. The
+trial used synthetic data throughout.
+
+## 9. Forwarding and screen routing verification
+
+- A Windows terminal session captured a binary POST, forwarded the exact
+  bytes and escaped path and query to a loopback receiver, returned the
+  receiver's HTTP 422 and response body, and found the delivery with the
+  ID returned to the caller. The inspector identified forwarding as the
+  source of the capture response.
+- Windows terminal checks exercised external header editing, filtered
+  batch approval, scripted inspection during capture, and exact JSON
+  Pointer copying after the screen refactor. The mode transition and
+  mid-mode resize tests passed.
+- Forwarding and replay share HTTP request rules. Existing replay tests
+  still exercise real captures, including `OPTIONS *`, a bare query, and
+  rejection of partial captures.
+
+## 10. Local release snapshot
+
+On 2026-12-11, GoReleaser built `0.3.0-next` from the current source in a
+temporary checkout. It produced amd64 and arm64 archives for Windows,
+macOS, and Linux. All 12 checksums matched and the six SPDX 2.3 inventories
+contained Go package entries. The extracted Windows amd64 executable
+reported `hookline v0.3.0-next` and returned an empty capture list without
+creating the configured data directory.
+
+The full Go suite passed on Windows with Go 1.24.0 and Go 1.27.4. Hosted
+native smoke tests on macOS and Linux and GitHub artifact attestations
+remain part of the next tagged run. The Go race check was deferred in this
+run and completed in the [follow-up](#12-release-and-cli-follow-up).
+
+## 11. Pilot rehearsal and follow-up regressions
+
+A Windows rehearsal installed `v0.3.0` with `go install` in a temporary
+directory. It captured a synthetic POST, replayed it from the TUI, reviewed
+and saved the fixture, and replayed the fixture from the CLI. Both replays
+reached the local receiver with matching bytes, path, and query. The CLI
+matched HTTP 200. The developer sessions and repeat-use study are open.
+[Pilot guide](PILOT.md)
+
+The current source suite exercises binary forwarding through `app.Open`,
+including the downstream status and the capture retained after reopening.
+It also checks that a large header-only diff waits for the rendering worker
+before replay and that a resize discards the stale result.
+
+## 12. Release and CLI follow-up
+
+- The Windows race suite passed on Go 1.27.4 with cgo enabled and shuffled
+  test order. The compiler was WinLibs MinGW-w64 GCC 16.2.0, extracted to a
+  temporary directory after checking the archive against its GitHub release
+  SHA-256. The shell used the temporary compiler without changing machine
+  settings. [Compiler release](https://github.com/brechtsanders/winlibs_mingw/releases/tag/16.2.0posix-23.1.3-14.0.0-ucrt-r3)
+- The Windows upgrade rehearsal captured a synthetic webhook using v0.3.0,
+  then opened the same directory with the source build. The original
+  history and configuration bytes were intact on open. Replay used the
+  saved target and delivered the exact escaped path, query, test header,
+  and body. The attempt appended to the history, and metadata inspection
+  still returned the same capture ID without its query or body.
+- A fresh GoReleaser snapshot produced six archives with 12 matching
+  archive and SBOM checksums. The expanded smoke ran on the extracted
+  Windows amd64 executable. It checked read-only inspection, exact fixture
+  replay, and a nonzero exit for an unexpected response status.
+  [Smoke harness](../scripts/release_smoke.py)
+- Targeted tests cover fixture error messages for failed duplicate
+  deliveries and incomplete inspection when six retained backups exceed
+  the five-archive scan bound. [Fixture tests](../cmd/hookline/fixture_test.go) · [Inspection tests](../internal/store/inspect_test.go)
+
+## 13. v0.4.0 release blocker rehearsal
+
+- A fresh vulnerability scan flagged Go standard-library issues addressed
+  by Go 1.27.5. With that toolchain pinned, `govulncheck` found zero
+  reachable vulnerabilities for Windows and Linux. The Windows race suite
+  and the Go 1.24.0 compatibility suite passed. [Go releases](https://go.dev/dl/#go1.27.5)
+- Workflow review found that a job-wide `GOTOOLCHAIN=local` caused the pinned
+  `setup-go` action to select the Go 1.24.0 compatibility minimum for
+  release builds. The action now reads the release pin before exporting
+  `local`. The tagged workflow also requires the vulnerability scan before
+  attestation. Actionlint passed. [Release workflow](../.github/workflows/release.yml)
+- A disposable v0.4.0 tag exercised the non-snapshot GoReleaser path. All
+  six archives reported Go 1.27.5 in their binary build information, all
+  12 checksums matched, and the six SPDX inventories contained Go package
+  entries. The release-note extractor selected the dated v0.4.0 section
+  and correctly rewrote repository-relative links.
+- The extracted Windows and Linux amd64 binaries both reported
+  `hookline v0.4.0` and passed help, read-only inspection, exact fixture
+  replay, and status mismatch checks. The Linux run used a local Linux
+  container with loopback only. Hosted macOS execution and GitHub
+  attestation remain open. [Smoke harness](../scripts/release_smoke.py)

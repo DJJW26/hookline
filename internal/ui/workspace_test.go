@@ -54,8 +54,8 @@ func TestWorkspaceLongRemoteDestinationRequiresCompleteReview(t *testing.T) {
 	m := newTestApp(t, []delivery.Delivery{d})
 	m.Update(tea.WindowSizeMsg{Width: 45, Height: 11})
 	m.target = "https://fixture.example.test/" + strings.Repeat("long/", 150)
-	m.cfg.replayDo = func(_ context.Context, _ string, _ delivery.Delivery, _ ...replay.Option) (replay.Result, error) {
-		return replay.Result{StatusCode: 204}, nil
+	m.cfg.Replay = func(_ context.Context, _ uint64, _ replay.Job) replay.Outcome {
+		return replay.Outcome{Result: replay.Result{StatusCode: 204}}
 	}
 	sendKey(t, m, "r")
 	if m.mode != modeReplayConfirm || sendKey(t, m, "Y") != nil {
@@ -81,7 +81,7 @@ func TestWorkspaceLongRemoteDestinationRequiresCompleteReview(t *testing.T) {
 
 func TestWorkspaceMotionStopsAtIdleAndCanBeDisabled(t *testing.T) {
 	m := newTestApp(t, nil)
-	m.cfg.ReduceMotion = false
+	m.runtime.ReduceMotion = false
 	m.replayPending = true
 	first := m.scheduleMotion()
 	if first == nil || m.scheduleMotion() != nil {
@@ -94,7 +94,7 @@ func TestWorkspaceMotionStopsAtIdleAndCanBeDisabled(t *testing.T) {
 	if _, next := m.Update(motionTick{}); next != nil || m.motion.scheduled {
 		t.Fatal("idle workspace should stop scheduling animation")
 	}
-	m.cfg.ReduceMotion = true
+	m.runtime.ReduceMotion = true
 	m.replayPending = true
 	if m.scheduleMotion() != nil || m.motionLabel() != "Replaying" {
 		t.Fatal("reduced motion should give static feedback")

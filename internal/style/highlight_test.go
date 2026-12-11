@@ -8,6 +8,7 @@ import (
 )
 
 func TestJSONRendersColoredAndWrapped(t *testing.T) {
+	t.Parallel()
 	forceTrueColor(t)
 	s := New(mustLookup(t, "dark"))
 	src := []byte(`{"action":"opened","count":42,"ok":true,"meta":null,"nested":{"list":[1,2,3]}}`)
@@ -31,6 +32,7 @@ func TestJSONRendersColoredAndWrapped(t *testing.T) {
 }
 
 func TestJSONInvalidFallsBackToPlain(t *testing.T) {
+	t.Parallel()
 	s := New(mustLookup(t, "dark"))
 	src := []byte("this is { not json")
 	out := s.JSON(src, 40)
@@ -40,6 +42,7 @@ func TestJSONInvalidFallsBackToPlain(t *testing.T) {
 }
 
 func TestJSONKeyVsStringValue(t *testing.T) {
+	t.Parallel()
 	forceTrueColor(t)
 	s := New(mustLookup(t, "dark"))
 	out := s.JSON([]byte(`{"key":"value"}`), 40)
@@ -50,6 +53,7 @@ func TestJSONKeyVsStringValue(t *testing.T) {
 }
 
 func TestPlainEscapesControlBytes(t *testing.T) {
+	t.Parallel()
 	s := New(mustLookup(t, "mono"))
 	out := s.Plain([]byte("a\x00b\x1fc\nd"), 40)
 	if !strings.Contains(out, `\x00`) || !strings.Contains(out, `\x1f`) {
@@ -61,6 +65,7 @@ func TestPlainEscapesControlBytes(t *testing.T) {
 }
 
 func TestHexDumpLayout(t *testing.T) {
+	t.Parallel()
 	s := New(mustLookup(t, "dark"))
 	body := []byte("hookline hexdump test 1234567890 ABCDEFGHIJKLMNOP")
 	out := s.HexDump(body, 80)
@@ -82,6 +87,7 @@ func TestHexDumpLayout(t *testing.T) {
 }
 
 func TestFormKeepsPairs(t *testing.T) {
+	t.Parallel()
 	forceTrueColor(t)
 	s := New(mustLookup(t, "dark"))
 	out := s.Form([][2]string{{"a", "1"}, {"b", "2 3"}, {"a", "again"}}, 40)
@@ -94,6 +100,7 @@ func TestFormKeepsPairs(t *testing.T) {
 }
 
 func TestFormEscapesDecodedFields(t *testing.T) {
+	t.Parallel()
 	s := New(mustLookup(t, "mono"))
 	out := s.Form([][2]string{{"a\x1bé", "\a\r\n\t\u009b\x9b東京"}, {"東京", "�"}}, 0)
 	want := "a\\x1bé  \\x07\\x0d\\x0a\\x09\\x9b\\x9b東京\n東京    �\n"
@@ -103,6 +110,7 @@ func TestFormEscapesDecodedFields(t *testing.T) {
 }
 
 func TestTruncateEndANSIAware(t *testing.T) {
+	t.Parallel()
 	forceTrueColor(t)
 	s := New(mustLookup(t, "dark"))
 	long := strings.Repeat("x", 60)
@@ -135,6 +143,7 @@ func stripANSI(s string) string {
 }
 
 func TestWrapZeroWidthNoop(t *testing.T) {
+	t.Parallel()
 	in := "line one\nline two"
 	if got := wrap(in, 0); got != in {
 		t.Errorf("wrap(_, 0) should be a no-op, got %q", got)
@@ -142,6 +151,7 @@ func TestWrapZeroWidthNoop(t *testing.T) {
 }
 
 func TestFormatHexPadsShortChunks(t *testing.T) {
+	t.Parallel()
 	got := formatHex([]byte{0x41})
 	if !strings.HasSuffix(got, strings.Repeat("   ", 15)) {
 		t.Errorf("short chunk not padded for alignment: %q", got)
@@ -152,6 +162,7 @@ func TestFormatHexPadsShortChunks(t *testing.T) {
 }
 
 func TestJSONLongStringKeyDetection(t *testing.T) {
+	t.Parallel()
 	// A string containing escaped quotes and a colon must not confuse the
 	// key/string classifier.
 	forceTrueColor(t)
@@ -168,6 +179,7 @@ func TestJSONLongStringKeyDetection(t *testing.T) {
 }
 
 func TestWrapBreaksUnbreakableRuns(t *testing.T) {
+	t.Parallel()
 	// A 2000-character token with no spaces must hard-wrap, never blow the
 	// frame width (regression: wordwrap alone passes long runs through).
 	s := New(mustLookup(t, "mono"))
@@ -180,6 +192,7 @@ func TestWrapBreaksUnbreakableRuns(t *testing.T) {
 }
 
 func TestWrappedStyledGraphemesRenderIndependently(t *testing.T) {
+	t.Parallel()
 	forceTrueColor(t)
 	s := New(mustLookup(t, "dark"))
 	const cluster = "👩‍💻"
@@ -204,5 +217,24 @@ func TestWrappedStyledGraphemesRenderIndependently(t *testing.T) {
 	}
 	if text.String() != body {
 		t.Fatalf("wrapped graphemes changed: %q", text.String())
+	}
+}
+
+func TestBidirectionalControlsAreVisibleAcrossRenderers(t *testing.T) {
+	t.Parallel()
+	s := New(mustLookup(t, "mono"))
+	raw := "safe\u202eevil\u202c\u2066text\u2069\u200e\u200f\u061c"
+	for name, got := range map[string]string{
+		"inline": EscapeInline(raw),
+		"plain":  s.Plain([]byte(raw), 0),
+		"json":   s.JSONPretty(`{"key":"`+raw+`"}`, 0),
+		"form":   s.Form([][2]string{{raw, raw}}, 0),
+	} {
+		if strings.ContainsAny(got, "\u202e\u202c\u2066\u2069\u200e\u200f\u061c") {
+			t.Errorf("%s contains invisible direction controls: %q", name, got)
+		}
+		if !strings.Contains(got, `\u202e`) || !strings.Contains(got, `\u061c`) {
+			t.Errorf("%s lost visible direction markers: %q", name, got)
+		}
 	}
 }

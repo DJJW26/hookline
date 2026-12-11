@@ -4,8 +4,10 @@ package listener
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net"
 	"net/http"
 	"strconv"
@@ -37,16 +39,29 @@ type Config struct {
 	// OnDelivery, when non-nil, is invoked from handler goroutines with each
 	// captured delivery.
 	OnDelivery func(delivery.Delivery)
+	// Admit reserves space in a capture pipeline before acknowledging receipt.
+	// A rejected delivery gets a retryable 503 and is never sent to OnDelivery.
+	Admit func(delivery.Delivery) bool
+	// ErrorLog receives net/http diagnostics. A nil logger discards them.
+	ErrorLog *log.Logger
+	// ForwardTarget sends accepted captures to a loopback HTTP(S) base URL
+	// and returns the downstream response to the original caller.
+	ForwardTarget string
 }
 
 // Listener is a running capture server. Stop it with Stop.
 type Listener struct {
-	srv        *http.Server
-	ln         net.Listener
-	host       string
-	port       int
-	onDelivery func(delivery.Delivery)
-	status     atomic.Int32
+	srv          *http.Server
+	ln           net.Listener
+	host         string
+	port         int
+	onDelivery   func(delivery.Delivery)
+	admit        func(delivery.Delivery) bool
+	forward      *forwarder
+	status       atomic.Int32
+	serveOnce    sync.Once
+	serveErrors  chan error
+	stopCaptures atomic.Bool
 
 	connMu   sync.Mutex
 	newConns map[net.Conn]struct{}
@@ -77,6 +92,10 @@ func Bind(cfg Config) (*Listener, error) {
 	if err := ValidateStatus(cfg.Status); err != nil {
 		return nil, err
 	}
+	forward, err := newForwarder(cfg.ForwardTarget)
+	if err != nil {
+		return nil, err
+	}
 	host := cfg.Host
 	if host == "" {
 		host = "127.0.0.1"
@@ -97,17 +116,25 @@ func Bind(cfg Config) (*Listener, error) {
 	if t, ok := ln.Addr().(*net.TCPAddr); ok {
 		port = t.Port
 	}
+	if forward != nil && forward.port == port {
+		_ = ln.Close()
+		return nil, errors.New("--forward destination must use a different port from the capture listener")
+	}
 	l := &Listener{
-		ln: ln, host: host, port: port, onDelivery: cfg.OnDelivery,
-		newConns: make(map[net.Conn]struct{}),
+		ln: ln, host: host, port: port, onDelivery: cfg.OnDelivery, admit: cfg.Admit, forward: forward,
+		newConns: make(map[net.Conn]struct{}), serveErrors: make(chan error, 1),
 	}
 	status := cfg.Status
 	if status == 0 {
 		status = http.StatusOK
 	}
 	l.status.Store(int32(status))
+	if cfg.ErrorLog == nil {
+		cfg.ErrorLog = log.New(io.Discard, "", 0)
+	}
 	l.srv = &http.Server{
 		Handler:                      l.handler(maxBody, maxConcurrent),
+		ErrorLog:                     cfg.ErrorLog,
 		DisableGeneralOptionsHandler: true,
 		ConnState:                    l.trackNewConn,
 		ReadHeaderTimeout:            5 * time.Second,
@@ -120,8 +147,18 @@ func Bind(cfg Config) (*Listener, error) {
 
 // Serve starts processing requests on the bound port in the background.
 func (l *Listener) Serve() {
-	go func() { _ = l.srv.Serve(l.ln) }()
+	l.serveOnce.Do(func() {
+		go func() {
+			defer close(l.serveErrors)
+			if err := l.srv.Serve(l.ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
+				l.serveErrors <- fmt.Errorf("listener: serving: %w", err)
+			}
+		}()
+	})
 }
+
+// ServeErrors delivers an unexpected serve error, if any, then closes.
+func (l *Listener) ServeErrors() <-chan error { return l.serveErrors }
 
 func (l *Listener) trackNewConn(conn net.Conn, state http.ConnState) {
 	l.connMu.Lock()
@@ -175,10 +212,8 @@ func (l *Listener) URL() string {
 }
 
 // Stop gracefully shuts the server down, waiting at most until ctx is done.
-// When graceful shutdown gives up — an in-flight handler outlived the
-// deadline — it falls back to a hard close: lingering connections are cut
-// so a torn request can never complete (and be recorded) after Stop
-// returns.
+// On forced shutdown it closes active connections and stops admitting capture
+// callbacks. An already admitted callback can outlive the shutdown deadline.
 func (l *Listener) Stop(ctx context.Context) error {
 	// Close connections still waiting for their first request immediately,
 	// leaving active captures for Shutdown to drain.
@@ -190,8 +225,10 @@ func (l *Listener) Stop(ctx context.Context) error {
 	l.connMu.Unlock()
 
 	// A listener that never entered Serve is still ours to release.
-	defer l.ln.Close()
+	l.serveOnce.Do(func() { close(l.serveErrors) })
+	defer func() { _ = l.ln.Close() }() // Shutdown may already have closed it.
 	if err := l.srv.Shutdown(ctx); err != nil {
+		l.stopCaptures.Store(true)
 		_ = l.srv.Close() // in-flight handlers exceeded ctx: cut them
 		return fmt.Errorf("listener: shutdown: %w", err)
 	}
@@ -213,7 +250,10 @@ func (l *Listener) handler(maxBody int64, maxConcurrent int) http.Handler {
 			http.Error(w, "capture capacity reached", http.StatusServiceUnavailable)
 			return
 		}
-		status := l.Status()
+		status := 0
+		if l.forward == nil {
+			status = l.Status()
+		}
 		body, readErr := io.ReadAll(io.LimitReader(r.Body, maxBody+1))
 		_ = r.Body.Close()
 		if readErr != nil {
@@ -238,19 +278,49 @@ func (l *Listener) handler(maxBody int64, maxConcurrent int) http.Handler {
 			SrcIP:          hostOnly(r.RemoteAddr),
 			ResponseStatus: status,
 			Truncated:      truncated,
+			Forwarding:     l.forward != nil,
 		}
 		if r.Host != "" {
 			d.Headers["Host"] = []string{r.Host}
 		}
-		h := w.Header()
-		h.Set("Content-Type", "text/plain")
-		h.Set("X-Hookline-ID", d.ID)
-		w.WriteHeader(status)
-		_, _ = io.WriteString(w, "hookline\n")
-		if cb := l.onDelivery; cb != nil {
+		if l.admit != nil && (l.stopCaptures.Load() || !l.admit(d)) {
+			w.Header().Set("Retry-After", "1")
+			http.Error(w, "capture queue is full or stopping", http.StatusServiceUnavailable)
+			return
+		}
+		if l.forward == nil {
+			writeReceipt(w, r.Method, d)
+		}
+		if cb := l.onDelivery; cb != nil && !l.stopCaptures.Load() {
 			cb(d)
 		}
+		if l.forward != nil {
+			l.forward.respond(w, r, d)
+		}
 	})
+}
+
+func writeReceipt(w http.ResponseWriter, method string, d delivery.Delivery) {
+	const receipt = "hookline\n"
+	h := w.Header()
+	h.Set("Content-Type", "text/plain")
+	h.Set("X-Hookline-ID", d.ID)
+	sendBody := false
+	switch d.ResponseStatus {
+	case http.StatusNoContent, http.StatusNotModified:
+	case http.StatusResetContent:
+		h.Set("Content-Length", "0")
+	default:
+		h.Set("Content-Length", strconv.Itoa(len(receipt)))
+		sendBody = method != http.MethodHead
+	}
+	w.WriteHeader(d.ResponseStatus)
+	if sendBody {
+		_, _ = io.WriteString(w, receipt)
+	}
+	// Finish the framed response before any persistence work. A write or
+	// flush failure does not invalidate the already captured request.
+	_ = http.NewResponseController(w).Flush()
 }
 
 // cloneHeaders deep-copies a header map so later request recycling cannot

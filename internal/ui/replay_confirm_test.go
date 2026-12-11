@@ -2,9 +2,11 @@ package ui
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"strings"
 	"testing"
+	"time"
 
 	tea "github.com/charmbracelet/bubbletea"
 
@@ -12,17 +14,66 @@ import (
 	"github.com/DJJW26/hookline/internal/replay"
 )
 
+func TestEscCancelsRunningReplay(t *testing.T) {
+	d := testDelivery(http.MethodPost, "/waiting", "{}")
+	m := newTestApp(t, []delivery.Delivery{d})
+	m.target = "http://127.0.0.1:4040"
+	started := make(chan struct{})
+	m.cfg.Replay = func(ctx context.Context, _ uint64, _ replay.Job) replay.Outcome {
+		close(started)
+		select {
+		case <-ctx.Done():
+			return replay.Outcome{Err: ctx.Err(), At: time.Now()}
+		case <-t.Context().Done():
+			return replay.Outcome{}
+		}
+	}
+	done := make(chan tea.Msg, 1)
+	cmd := sendKey(t, m, "r")
+	if cmd == nil {
+		t.Fatal("replay was not scheduled")
+	}
+	go func() { done <- cmd() }()
+	select {
+	case <-started:
+	case <-time.After(time.Second):
+		t.Fatal("replay did not start")
+	}
+	if !strings.Contains(m.hints(), "cancel replay") {
+		t.Fatal("workspace footer is missing the cancel action")
+	}
+	sendKey(t, m, "esc")
+	select {
+	case got := <-done:
+		msg := got.(replayResultMsg)
+		if !errors.Is(msg.err, context.Canceled) {
+			t.Fatalf("replay returned %v", msg.err)
+		}
+		m.Update(msg)
+	case <-time.After(time.Second):
+		t.Fatal("replay did not cancel")
+	}
+	if m.replayPending || m.replayCancel != nil || len(m.replayAttempts[d.ID]) != 1 {
+		t.Fatal("cancel did not settle the replay and record the attempt")
+	}
+	sendKey(t, m, "4")
+	if view := m.View(); !strings.Contains(view, "Recent replay attempts") || !strings.Contains(view, "canceled") {
+		t.Fatalf("response tab is missing the canceled attempt:\n%s", view)
+	}
+}
+
 func TestDiffReviewBlocksOriginalReplayShortcuts(t *testing.T) {
 	original := testDelivery(http.MethodPost, "/hooks/source", "original")
 	latest := testDelivery(http.MethodPost, "/hooks/latest", "latest")
 	m := newTestApp(t, []delivery.Delivery{latest, original})
 	m.target = "http://127.0.0.1:3000"
 	const edited = "edited"
-	m.cfg.replayDo = func(_ context.Context, _ string, got delivery.Delivery, _ ...replay.Option) (replay.Result, error) {
+	m.cfg.Replay = func(_ context.Context, _ uint64, job replay.Job) replay.Outcome {
+		got := job.Delivery
 		if got.ID != original.ID || string(got.Body) != edited {
 			t.Fatalf("replay sent delivery %q with body %q", got.ID, got.Body)
 		}
-		return replay.Result{StatusCode: http.StatusAccepted}, nil
+		return replay.Outcome{Result: replay.Result{StatusCode: http.StatusAccepted}}
 	}
 	m.Update(editorDoneMsg{d: original, body: []byte(edited)})
 	draft := m.pending
@@ -85,12 +136,13 @@ func TestRemoteReplayConfirmationSendsReviewedEditOnce(t *testing.T) {
 	m.target = target
 	const edited = `{"count":2}`
 	var calls int
-	m.cfg.replayDo = func(_ context.Context, gotTarget string, got delivery.Delivery, _ ...replay.Option) (replay.Result, error) {
+	m.cfg.Replay = func(_ context.Context, _ uint64, job replay.Job) replay.Outcome {
+		gotTarget, got := job.Target, job.Delivery
 		calls++
 		if gotTarget != target || got.Method != in.Method || got.URL() != in.URL() || string(got.Body) != edited {
 			t.Fatalf("replay sent target %q, method %q, path %q and body %q", gotTarget, got.Method, got.URL(), got.Body)
 		}
-		return replay.Result{StatusCode: http.StatusAccepted}, nil
+		return replay.Outcome{Result: replay.Result{StatusCode: http.StatusAccepted}}
 	}
 	m.Update(editorDoneMsg{d: in, body: []byte(edited)})
 	if cmd := sendKey(t, m, "s"); cmd != nil || m.mode != modeReplayConfirm {
@@ -140,6 +192,37 @@ func TestRemoteReplayConfirmationInvalidatesAfterTargetChange(t *testing.T) {
 	m.toast = nil
 	if cmd := sendKey(t, m, "r"); cmd != nil || m.mode != modeReplayConfirm || m.pendingReplay.target != m.target {
 		t.Fatal("new target needs its own confirmation")
+	}
+}
+
+func TestDraftRequiresExactPreparedDestinationReview(t *testing.T) {
+	d := testDelivery(http.MethodPost, "/with a space", `{"count":1}`)
+	m := newTestApp(t, []delivery.Delivery{d})
+	m.target = "https://staging.example.test"
+	m.Update(editorDoneMsg{d: d, body: []byte(`{"count":2}`)})
+	if cmd := sendKey(t, m, "Y"); cmd != nil || m.mode != modeReplayConfirm {
+		t.Fatal("normalizing the displayed destination must require a new review")
+	}
+	if !strings.Contains(m.View(), "/with%20a%20space") {
+		t.Fatal("review did not show the prepared URL")
+	}
+	p := m.pendingReplay.prepared
+	var calls int
+	m.cfg.Replay = func(_ context.Context, _ uint64, job replay.Job) replay.Outcome {
+		calls++
+		if job.Prepared != p || string(job.Delivery.Body) != `{"count":2}` {
+			t.Fatal("the send did not reuse the reviewed request")
+		}
+		return replay.Outcome{Result: replay.Result{StatusCode: http.StatusAccepted}}
+	}
+	cmd := sendKey(t, m, "Y")
+	if cmd == nil || m.pendingReplay != nil {
+		t.Fatal("approval did not consume the prepared review")
+	}
+	m.Update(cmd())
+	sendKey(t, m, "Y")
+	if calls != 1 {
+		t.Fatalf("approved request sent %d times", calls)
 	}
 }
 

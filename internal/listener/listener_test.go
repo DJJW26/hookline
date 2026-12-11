@@ -51,14 +51,17 @@ type respInfo struct {
 // waitFor polls cond until it holds or the timeout elapses.
 func waitFor(t *testing.T, timeout time.Duration, desc string, cond func() bool) {
 	t.Helper()
-	deadline := time.Now().Add(timeout)
-	for time.Now().Before(deadline) {
-		if cond() {
-			return
+	deadline := time.NewTimer(timeout)
+	defer deadline.Stop()
+	poll := time.NewTicker(5 * time.Millisecond)
+	defer poll.Stop()
+	for !cond() {
+		select {
+		case <-deadline.C:
+			t.Fatalf("timed out after %v waiting for %s", timeout, desc)
+		case <-poll.C:
 		}
-		time.Sleep(5 * time.Millisecond)
 	}
-	t.Fatalf("timed out after %v waiting for %s", timeout, desc)
 }
 
 func TestListenerConcurrentCapture(t *testing.T) {

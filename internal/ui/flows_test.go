@@ -54,15 +54,16 @@ func TestEditedReplayCanBeRetriedAfterNetworkError(t *testing.T) {
 	m := newTestApp(t, []delivery.Delivery{d})
 	m.target = "http://127.0.0.1:1234"
 	attempts := 0
-	m.cfg.replayDo = func(_ context.Context, _ string, d delivery.Delivery, _ ...replay.Option) (replay.Result, error) {
+	m.cfg.Replay = func(_ context.Context, _ uint64, job replay.Job) replay.Outcome {
+		d := job.Delivery
 		attempts++
 		if string(d.Body) != "edited" {
 			t.Fatalf("unexpected replay body %q", d.Body)
 		}
 		if attempts == 1 {
-			return replay.Result{}, errors.New("connection refused")
+			return replay.Outcome{Err: errors.New("connection refused")}
 		}
-		return replay.Result{StatusCode: 202}, nil
+		return replay.Outcome{Result: replay.Result{StatusCode: 202}}
 	}
 	m.Update(editorDoneMsg{d: d, body: []byte("edited")})
 	cmd := sendKey(t, m, "s")

@@ -1,0 +1,40 @@
+name: Fuzz parsers
+
+on:
+  pull_request:
+  schedule:
+    - cron: '36 3 * * 1'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  fuzz:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - package: style
+            target: FuzzTerminalText
+          - package: fixture
+            target: FuzzFixtureCodec
+          - package: replay
+            target: FuzzReplayFormatting
+          - package: ui
+            target: FuzzInputParsers
+          - package: store
+            target: FuzzHistoryTail
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+      - name: Fuzz
+        env:
+          FUZZ_PACKAGE: ${{ matrix.package }}
+          FUZZ_TARGET: ${{ matrix.target }}
+          FUZZ_TIME: ${{ github.event_name == 'schedule' && '3m' || '30s' }}
+          GOTOOLCHAIN: local
+        run: go test -run '^$' -fuzz "^${FUZZ_TARGET}$" -fuzztime "$FUZZ_TIME" "./internal/$FUZZ_PACKAGE"

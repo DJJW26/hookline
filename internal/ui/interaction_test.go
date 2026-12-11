@@ -91,7 +91,7 @@ func probeMetrics(view string) (lines, maxW int) {
 
 // --- 1. layout invariants across terminal sizes --------------------------
 
-func TestProbeFrameSweepSizes(t *testing.T) {
+func TestFrameSweepSizes(t *testing.T) {
 	sizes := [][2]int{{20, 6}, {40, 10}, {60, 15}, {80, 24}, {120, 30}, {200, 60}}
 	for _, sz := range sizes {
 		w, h := sz[0], sz[1]
@@ -108,7 +108,7 @@ func TestProbeFrameSweepSizes(t *testing.T) {
 	}
 }
 
-func TestProbeResizeTransitionsMidMode(t *testing.T) {
+func TestResizeTransitionsMidMode(t *testing.T) {
 	// Help open at a comfortable size, then shrunk under the overlay.
 	m := newTestApp(t, nil)
 	sendKey(t, m, "?")
@@ -140,7 +140,7 @@ func TestProbeResizeTransitionsMidMode(t *testing.T) {
 	}
 }
 
-func TestProbeHelpTwoColumnThreshold(t *testing.T) {
+func TestHelpTwoColumnThreshold(t *testing.T) {
 	// Derive the crossover from the twoColumnFits budget (widest row * 2 +
 	// 3 gap + 8 panel chrome). Updated: the widest row grew to 44 with the
 	// PgUp/PgDn key column ("1-4 h/l  body / headers / raw / response") and
@@ -182,13 +182,12 @@ func TestProbeHelpTwoColumnThreshold(t *testing.T) {
 
 // --- 2. selection / scroll state ------------------------------------------
 
-func longBodyDelivery(path string, n int) delivery.Delivery {
-	d := testDelivery("POST", path, strings.Repeat("line\n", n))
-	return d
+func longBodyDelivery() delivery.Delivery {
+	return testDelivery("POST", "/long", strings.Repeat("line\n", 120))
 }
 
-func TestProbeDetailScrollResetsOnSelection(t *testing.T) {
-	long := longBodyDelivery("/long", 120)
+func TestDetailScrollResetsOnSelection(t *testing.T) {
+	long := longBodyDelivery()
 	short := testDelivery("GET", "/short", `{}`)
 	m := newTestApp(t, []delivery.Delivery{short, long}) // items: long, short
 	sendKey(t, m, "tab")                                 // focus detail
@@ -209,8 +208,8 @@ func TestProbeDetailScrollResetsOnSelection(t *testing.T) {
 	}
 }
 
-func TestProbeDetailScrollClampedBeforeView(t *testing.T) {
-	long := longBodyDelivery("/long", 120)
+func TestDetailScrollClampedBeforeView(t *testing.T) {
+	long := longBodyDelivery()
 	m := newTestApp(t, []delivery.Delivery{long})
 	sendKey(t, m, "tab")
 	for i := 0; i < 200; i++ {
@@ -226,8 +225,8 @@ func TestProbeDetailScrollClampedBeforeView(t *testing.T) {
 	}
 }
 
-func TestProbeDetailTabSwitchResetsScroll(t *testing.T) {
-	long := longBodyDelivery("/long", 120)
+func TestDetailTabSwitchResetsScroll(t *testing.T) {
+	long := longBodyDelivery()
 	m := newTestApp(t, []delivery.Delivery{long})
 	sendKey(t, m, "tab")
 	for i := 0; i < 7; i++ {
@@ -244,7 +243,7 @@ func TestProbeDetailTabSwitchResetsScroll(t *testing.T) {
 	}
 }
 
-func TestProbeGGWithFilterActive(t *testing.T) {
+func TestGGWithFilterActive(t *testing.T) {
 	var initial []delivery.Delivery
 	for i := 0; i < 12; i++ {
 		method := "POST"
@@ -254,7 +253,7 @@ func TestProbeGGWithFilterActive(t *testing.T) {
 		initial = append(initial, testDelivery(method, fmt.Sprintf("/i/%02d", i), `{}`))
 	}
 	m := newTestApp(t, initial)
-	sendKey(t, m, "f") // GET only
+	sendKey(t, m, "F") // GET only
 	vis := m.visible()
 	if len(vis) != 6 {
 		t.Fatalf("GET filter visible = %d, want 6", len(vis))
@@ -275,7 +274,7 @@ func TestProbeGGWithFilterActive(t *testing.T) {
 	}
 }
 
-func TestProbeSelectionIntegrityAfter500Burst(t *testing.T) {
+func TestSelectionIntegrityAfter500Burst(t *testing.T) {
 	seed := testDelivery("POST", "/seed", `{}`)
 	m := newTestApp(t, []delivery.Delivery{seed})
 	wantSel := m.list.selectedID
@@ -303,7 +302,7 @@ func TestProbeSelectionIntegrityAfter500Burst(t *testing.T) {
 	assertFrameFits(t, view, m.width, m.height)
 }
 
-func TestProbeFilterCycleWrapsAllMethods(t *testing.T) {
+func TestFilterCycleWrapsAllMethods(t *testing.T) {
 	var initial []delivery.Delivery
 	for _, meth := range []string{"GET", "POST", "PUT", "PATCH", "DELETE"} {
 		initial = append(initial, testDelivery(meth, "/"+meth, `{}`))
@@ -314,13 +313,13 @@ func TestProbeFilterCycleWrapsAllMethods(t *testing.T) {
 		if got := len(m.visible()); got != want {
 			t.Fatalf("step %d: visible = %d, want %d (methodIdx=%d)", i, got, want, m.methodIdx)
 		}
-		sendKey(t, m, "f")
+		sendKey(t, m, "F")
 	}
 }
 
 // --- 3. mode state machine -------------------------------------------------
 
-func TestProbeModeTransitionMatrix(t *testing.T) {
+func TestModeTransitionMatrix(t *testing.T) {
 	keys := []string{"esc", "enter", "tab", "q", "?", "/", "t", "f", "r", "x", "s", "y"}
 	for _, startMode := range []mode{modeNormal, modeSearch, modeTarget, modeDiff, modeConfirm, modeHelp} {
 		for _, k := range keys {
@@ -387,7 +386,7 @@ func enterMode(t *testing.T, m *Model, target mode) {
 	}
 }
 
-func TestProbeSpecialKeysTypedIntoSearch(t *testing.T) {
+func TestSpecialKeysTypedIntoSearch(t *testing.T) {
 	m := newTestApp(t, []delivery.Delivery{testDelivery("POST", "/p", `{}`)})
 	sendKey(t, m, "/")
 	sendKey(t, m, "?") // must be typed, not open help
@@ -408,7 +407,7 @@ func TestProbeSpecialKeysTypedIntoSearch(t *testing.T) {
 	}
 }
 
-func TestProbeEnterInConfirmClears(t *testing.T) {
+func TestEnterInConfirmClears(t *testing.T) {
 	m := newTestApp(t, []delivery.Delivery{testDelivery("POST", "/p", `{}`)})
 	sendKey(t, m, "x")
 	sendKey(t, m, "enter")
@@ -417,7 +416,7 @@ func TestProbeEnterInConfirmClears(t *testing.T) {
 	}
 }
 
-func TestProbeCtrlUIsClearsLiveSearch(t *testing.T) {
+func TestCtrlUIsClearsLiveSearch(t *testing.T) {
 	// Updated: ctrl+u no longer clears the live search from normal mode
 	// (it pages the list there); inside the find prompt it still wipes the
 	// input and keeps the prompt open. esc clears the live filter (hint
@@ -484,7 +483,7 @@ func TestOlderToastExpiryKeepsNewerError(t *testing.T) {
 	}
 }
 
-func TestProbeToastWhileInHelpMode(t *testing.T) {
+func TestToastWhileInHelpMode(t *testing.T) {
 	m := newTestApp(t, []delivery.Delivery{testDelivery("POST", "/p", `{}`)})
 	sendKey(t, m, "?")
 	model, _ := m.Update(replayResultMsg{d: testDelivery("POST", "/p", ""), err: errors.New("boom")})
@@ -499,7 +498,7 @@ func TestProbeToastWhileInHelpMode(t *testing.T) {
 	assertFrameFits(t, view, 120, 30)
 }
 
-func TestProbeLongToastTruncatesStatusLine(t *testing.T) {
+func TestLongToastTruncatesStatusLine(t *testing.T) {
 	m := newTestApp(t, []delivery.Delivery{testDelivery("POST", "/p", `{}`)})
 	probeResize(t, m, 80, 24)
 	long := strings.Repeat("E", 300)
@@ -516,7 +515,7 @@ func TestProbeLongToastTruncatesStatusLine(t *testing.T) {
 	}
 }
 
-func TestProbeStatusLineLongVersionOverflow(t *testing.T) {
+func TestStatusLineLongVersionOverflow(t *testing.T) {
 	m := probeApp(t, []delivery.Delivery{testDelivery("POST", "/p", `{}`)}, func(c *Config) {
 		c.Version = "9.9.9-some-very-long-prerelease-tag"
 	})
@@ -533,7 +532,7 @@ func TestProbeStatusLineLongVersionOverflow(t *testing.T) {
 	t.Logf("status line width with long version at 40 cols: %d", w)
 }
 
-func TestProbeHeaderLongListenURLOverflow(t *testing.T) {
+func TestHeaderLongListenURLOverflow(t *testing.T) {
 	m := probeApp(t, []delivery.Delivery{testDelivery("POST", "/p", `{}`)}, func(c *Config) {
 		c.ListenURL = "http://webhook-inspector.example.very-long-domain.name:8443/base/path"
 	})
@@ -550,8 +549,8 @@ func TestProbeHeaderLongListenURLOverflow(t *testing.T) {
 
 // --- 5. mouse ----------------------------------------------------------------
 
-func TestProbeWheelDetailAtScrollZero(t *testing.T) {
-	m := newTestApp(t, []delivery.Delivery{longBodyDelivery("/long", 120)})
+func TestWheelDetailAtScrollZero(t *testing.T) {
+	m := newTestApp(t, []delivery.Delivery{longBodyDelivery()})
 	sendKey(t, m, "tab")           // focus detail
 	probeWheel(t, m, true, 60, 10) // wheel up at scroll 0
 	if m.detail.scroll != 0 {
@@ -564,7 +563,7 @@ func TestProbeWheelDetailAtScrollZero(t *testing.T) {
 	}
 }
 
-func TestProbeWheelListEdgesAndSelectionPull(t *testing.T) {
+func TestWheelListEdgesAndSelectionPull(t *testing.T) {
 	var initial []delivery.Delivery
 	for i := 0; i < 30; i++ {
 		initial = append(initial, testDelivery("POST", fmt.Sprintf("/i/%02d", i), `{}`))
@@ -597,7 +596,7 @@ func TestProbeWheelListEdgesAndSelectionPull(t *testing.T) {
 	}
 }
 
-func TestProbeTinyWorkspaceWheelKeepsSelection(t *testing.T) {
+func TestTinyWorkspaceWheelKeepsSelection(t *testing.T) {
 	d := testDelivery("GET", "/tiny", "{}")
 	m := newTestApp(t, []delivery.Delivery{d})
 	probeResize(t, m, 2, 1)
@@ -608,7 +607,7 @@ func TestProbeTinyWorkspaceWheelKeepsSelection(t *testing.T) {
 	assertFrameFits(t, m.View(), 2, 1)
 }
 
-func TestProbeClickBoundaryRows(t *testing.T) {
+func TestClickBoundaryRows(t *testing.T) {
 	var initial []delivery.Delivery
 	for i := 0; i < 30; i++ {
 		initial = append(initial, testDelivery("POST", fmt.Sprintf("/i/%02d", i), `{}`))
@@ -641,7 +640,7 @@ func TestProbeClickBoundaryRows(t *testing.T) {
 	}
 }
 
-func TestProbeClickSplitPaneBoundaries(t *testing.T) {
+func TestClickSplitPaneBoundaries(t *testing.T) {
 	var initial []delivery.Delivery
 	for i := 0; i < 10; i++ {
 		initial = append(initial, testDelivery("POST", fmt.Sprintf("/i/%d", i), `{}`))
@@ -659,7 +658,7 @@ func TestProbeClickSplitPaneBoundaries(t *testing.T) {
 	}
 }
 
-func TestProbeClicksIgnoredInNonNormalModes(t *testing.T) {
+func TestClicksIgnoredInNonNormalModes(t *testing.T) {
 	for _, target := range []mode{modeSearch, modeTarget, modeConfirm, modeDiff, modeHelp} {
 		m := newTestApp(t, []delivery.Delivery{
 			testDelivery("POST", "/a", `{}`),
@@ -676,7 +675,7 @@ func TestProbeClicksIgnoredInNonNormalModes(t *testing.T) {
 	}
 }
 
-func TestProbeStackedMouseAt80x24(t *testing.T) {
+func TestStackedMouseAt80x24(t *testing.T) {
 	var initial []delivery.Delivery
 	for i := 0; i < 8; i++ {
 		initial = append(initial, testDelivery("POST", fmt.Sprintf("/i/%d", i), `{}`))
@@ -704,7 +703,7 @@ func TestProbeStackedMouseAt80x24(t *testing.T) {
 
 // --- 6. input widget -----------------------------------------------------------
 
-func TestProbeInputMultibyteRunes(t *testing.T) {
+func TestInputMultibyteRunes(t *testing.T) {
 	in := newInput("find", "")
 	in.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("héllo")})
 	in.Update(tea.KeyMsg{Type: tea.KeySpace})
@@ -731,7 +730,7 @@ func TestProbeInputMultibyteRunes(t *testing.T) {
 	}
 }
 
-func TestProbeInputBackspaceAtZero(t *testing.T) {
+func TestInputBackspaceAtZero(t *testing.T) {
 	in := newInput("find", "ab")
 	in.Update(tea.KeyMsg{Type: tea.KeyHome}) // cursor 0
 	in.Update(tea.KeyMsg{Type: tea.KeyBackspace})
@@ -744,7 +743,7 @@ func TestProbeInputBackspaceAtZero(t *testing.T) {
 	}
 }
 
-func TestProbeInputEscEmpty(t *testing.T) {
+func TestInputEscEmpty(t *testing.T) {
 	m := newTestApp(t, nil)
 	sendKey(t, m, "/")
 	cmd := sendKey(t, m, "esc")
@@ -758,7 +757,7 @@ func TestProbeInputEscEmpty(t *testing.T) {
 
 // --- 7. rendering edge cases -----------------------------------------------------
 
-func TestProbeEmptyPathAndBoundaryPath(t *testing.T) {
+func TestEmptyPathAndBoundaryPath(t *testing.T) {
 	m := newTestApp(t, []delivery.Delivery{testDelivery("POST", "", `{"k":1}`)})
 	probeResize(t, m, 80, 24)
 	view := m.View()
@@ -785,7 +784,7 @@ func listPaneView(m *Model, view string) string {
 	return b.String()
 }
 
-func TestProbePathTruncationBoundary(t *testing.T) {
+func TestPathTruncationBoundary(t *testing.T) {
 	const budget = 15 // inner 41 cells, less 9 time, 6 replay, 11 method/selection
 
 	exact := "/" + strings.Repeat("a", budget-1) // URL width == budget
@@ -808,7 +807,7 @@ func TestProbePathTruncationBoundary(t *testing.T) {
 	assertFrameFits(t, view2, 120, 30)
 }
 
-func TestProbeMethodDeleteVsGetAlignment(t *testing.T) {
+func TestMethodDeleteVsGetAlignment(t *testing.T) {
 	if got := methodLabel("DELETE"); lipgloss.Width(got) != 6 {
 		t.Errorf("methodLabel(DELETE) = %q (%d cols), want 6", got, lipgloss.Width(got))
 	}
@@ -826,7 +825,7 @@ func TestProbeMethodDeleteVsGetAlignment(t *testing.T) {
 	assertFrameFits(t, view, 120, 30)
 }
 
-func TestProbeUnreadMarkerWithSelection(t *testing.T) {
+func TestUnreadMarkerWithSelection(t *testing.T) {
 	a := testDelivery("POST", "/a", `{}`)
 	m := newTestApp(t, []delivery.Delivery{a})
 	// A second, unread delivery arrives while /a stays selected.
@@ -846,7 +845,7 @@ func TestProbeUnreadMarkerWithSelection(t *testing.T) {
 	assertFrameFits(t, view, 120, 30)
 }
 
-func TestProbeEmptyStateNarrowOverflow(t *testing.T) {
+func TestEmptyStateNarrowOverflow(t *testing.T) {
 	m := newTestApp(t, nil)
 	probeResize(t, m, 120, 30)
 	assertFrameFits(t, m.View(), 120, 30) // comfortable size fits
@@ -865,7 +864,7 @@ func TestProbeEmptyStateNarrowOverflow(t *testing.T) {
 	assertFrameFits(t, m.View(), 40, 10)
 }
 
-func TestProbeDiffViewUnwrappedLinesOverflow(t *testing.T) {
+func TestDiffViewUnwrappedLinesOverflow(t *testing.T) {
 	in := testDelivery("POST", "/hooks/x", `{"count":1}`)
 	m := newTestApp(t, []delivery.Delivery{in})
 	long := `{"count":2,"pad":"` + strings.Repeat("Y", 200) + `"}`
@@ -894,7 +893,7 @@ func TestProbeDiffViewUnwrappedLinesOverflow(t *testing.T) {
 
 // --- 8. format helpers ------------------------------------------------------------
 
-func TestProbeHumanSizeBoundaries(t *testing.T) {
+func TestHumanSizeBoundaries(t *testing.T) {
 	cases := []struct {
 		n    int
 		want string
@@ -913,7 +912,7 @@ func TestProbeHumanSizeBoundaries(t *testing.T) {
 	}
 }
 
-func TestProbeKindLabels(t *testing.T) {
+func TestKindLabels(t *testing.T) {
 	form := testDelivery("POST", "/f", "a=1&b=2")
 	form.Headers = map[string][]string{"Content-Type": {"application/x-www-form-urlencoded"}}
 	bin := testDelivery("POST", "/b", "\x00\x01payload")
@@ -937,7 +936,7 @@ func TestProbeKindLabels(t *testing.T) {
 	}
 }
 
-func TestProbeFormPairsMalformedEscapes(t *testing.T) {
+func TestFormPairsMalformedEscapes(t *testing.T) {
 	pairs := formPairs([]byte("a=%zz&%=x&100%=&ok"))
 	want := [][2]string{
 		{"a", "%zz"}, // bad value escape kept raw
@@ -955,7 +954,7 @@ func TestProbeFormPairsMalformedEscapes(t *testing.T) {
 	}
 }
 
-func TestProbeDayTimeFormat(t *testing.T) {
+func TestDayTimeFormat(t *testing.T) {
 	now := time.Now()
 	if got := dayTime(now); got != now.Format("15:04:05") {
 		t.Errorf("today: dayTime = %q, want 15:04:05", got)
@@ -972,7 +971,7 @@ func TestProbeDayTimeFormat(t *testing.T) {
 
 // --- 9. data-path extras -----------------------------------------------------------
 
-func TestProbeClearThenBurstRebuildsCaches(t *testing.T) {
+func TestClearThenBurstRebuildsCaches(t *testing.T) {
 	m := newTestApp(t, []delivery.Delivery{testDelivery("POST", "/one", `{}`)})
 	sendKey(t, m, "x")
 	sendKey(t, m, "y")
@@ -994,7 +993,7 @@ func TestProbeClearThenBurstRebuildsCaches(t *testing.T) {
 	}
 }
 
-func TestProbeEvictionKeepsAtLeastOne(t *testing.T) {
+func TestEvictionKeepsAtLeastOne(t *testing.T) {
 	// maxSessionBytes is 256MB — too heavy to exercise with real bodies
 	// here; evictOld's loop guard (len > 1) is exercised via a direct call
 	// on an under-cap session, which must be a no-op.
