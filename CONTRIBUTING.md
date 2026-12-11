@@ -6,7 +6,7 @@ issues through the [security policy](SECURITY.md), without public details.
 
 ## Build and verify
 
-The current checkout requires Go 1.24.0 or later. CI checks that minimum
+The current checkout requires Go 1.24.2 or later. CI checks that minimum
 with automatic toolchain downloads disabled. The current release workflow
 uses the toolchain in `go.mod`. Run from the repository root:
 

@@ -5,6 +5,11 @@ Earlier releases retain their [GitHub release history](https://github.com/DJJW26
 
 ## [Unreleased]
 
+### Changed
+
+- Updated the Charm terminal libraries and `golang.org/x/sys`. Source builds
+  now require Go 1.24.2 or later.
+
 ## [v0.4.0] - 2026-12-12
 
 ### Added
