@@ -450,3 +450,17 @@ before replay and that a resize discards the stale result.
   replay, and status mismatch checks. The Linux run used a local Linux
   container with loopback only. Hosted macOS execution and GitHub
   attestation remain open. [Smoke harness](../scripts/release_smoke.py)
+
+## 14. Published v0.4.0 verification
+
+The v0.4.0 tag targets `1aca915551aeeb2209d5bb6e8a5a61ac39147e20`.
+GitHub Actions passed CI, the vulnerability scan, and native archive smoke
+tests on Windows amd64, Linux amd64, and macOS arm64. Attestation and
+publication both completed. [Tagged workflow](https://github.com/DJJW26/hookline/actions/runs/48862971006)
+
+The public release lists six archives, six SBOMs, and the checksum manifest.
+All 12 public asset digests matched the hosted workflow artifacts and the
+published manifest. GitHub CLI verified the manifest's attestation against
+the release workflow and v0.4.0 tag. Both the Windows archive and
+`go install ...@v0.4.0` passed version, inspection, and fixture replay smoke
+checks. [Published release](https://github.com/DJJW26/hookline/releases/tag/v0.4.0)

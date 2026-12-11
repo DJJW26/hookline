@@ -41,7 +41,7 @@ alongside the existing Go release.
 
 - [ ] **Review installation friction from the pilot.** Record operating systems, how participants installed Hookline, and where installation failed or required extra setup. Done when there is enough evidence to choose whether an additional channel is worth maintaining.
 - [x] **Choose the maintained distribution channels.** Keep GitHub archives for Windows, macOS, and Linux, with `go install` as the source option. Defer npm, Homebrew, and Scoop until concrete installation or upgrade friction warrants their maintenance. Published-channel checks and the audience/benefit comparison are recorded; pilot installation evidence is still outstanding. [Distribution decision](ROADMAP_DECISIONS.md#distribution-decision)
-- [ ] **Follow through on WinGet community publication.** The v0.3.0 package passed automated validation and is awaiting moderator approval. Verify the package and its version after publication, then check install and upgrade against the maintained release. [WinGet submission](https://github.com/microsoft/winget-pkgs/pull/497192)
+- [ ] **Follow through on WinGet community publication.** The existing pull request now targets v0.4.0. The published x64 and Arm64 ZIPs passed local manifest validation. Upstream validation and moderator approval are pending. Verify package installation and upgrades after it appears in WinGet. [WinGet submission](https://github.com/microsoft/winget-pkgs/pull/497192)
 - [ ] **Verify the Terminal Trove listing.** Terminal Trove acknowledged receipt of the submission on 2026-12-04. Check that the public directory lists Hookline and points to the maintained release. [Terminal Trove directory](https://terminaltrove.com/list/)
 
 ## 7. Verify the next GitHub release
@@ -55,7 +55,7 @@ alongside the existing Go release.
 - [x] **Clear the reachable Go vulnerability findings.** The release compiler is Go 1.27.5. Windows and Linux-target scans found zero reachable vulnerabilities, and the Go 1.24.0 compatibility suite passed. [Verification record](FINDINGS.md#13-v040-release-blocker-rehearsal)
 - [x] **Rehearse the non-snapshot tagged build.** An isolated local v0.4.0 tag produced all six archives, SBOMs, checksums, and dated release notes. [Verification record](FINDINGS.md#13-v040-release-blocker-rehearsal)
 - [x] **Smoke-test the packaged Linux binary.** The Linux amd64 candidate passed archive verification, version, help, read-only inspection, and exact loopback fixture replay in a Linux container. [Verification record](FINDINGS.md#13-v040-release-blocker-rehearsal)
-- [ ] **Verify the v0.4.0 tagged build in GitHub Actions.** The tag is pushed and the Go module install passed. Confirm that native smoke tests and CI pass, attestations are generated, and the published release contains the verified artifacts. [Tagged workflow](https://github.com/DJJW26/hookline/actions/runs/48862971006)
+- [x] **Verify the v0.4.0 tagged build in GitHub Actions.** Native smoke and CI passed on Windows, macOS, and Linux. The published asset digests matched the attested checksum manifest. Windows archive and versioned Go installs passed the CLI smoke tests. [Tagged workflow](https://github.com/DJJW26/hookline/actions/runs/48862971006) · [GitHub release](https://github.com/DJJW26/hookline/releases/tag/v0.4.0)
 
 ## 8. Close architecture audit follow-ups
 

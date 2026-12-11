@@ -145,4 +145,6 @@ and a duplicate-listing check. Its
 [alphabetical list](https://terminaltrove.com/list/) had no `hookline`
 match on the evaluation date. Use this repository's GitHub release and
 demo when preparing a submission, and verify the list again before sending.
-No submission or listing acceptance is claimed here.
+Terminal Trove acknowledged receipt of Hookline's submission on
+2026-12-04. Public listing verification is still open.
+[Workplan](WORKPLAN.md#6-revisit-distribution-after-the-github-release)
