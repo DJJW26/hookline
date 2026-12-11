@@ -6,8 +6,8 @@ reviewed captures into repeatable tests. The module is
 `github.com/DJJW26/hookline`. The checkout supports Go 1.24.0 and later.
 The release workflow builds with the Go toolchain pinned in `go.mod`.
 
-The latest local release tag is `v0.3.0`. Check the tag when documenting
-what users get from released binaries.
+Check the latest published release and its tag when documenting what
+users get from released binaries.
 
 Use independent judgment when choosing how to carry out a request. If a
 requested approach is counterproductive or a better option materially improves
