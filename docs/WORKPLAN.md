@@ -11,7 +11,7 @@ See the [changelog](../CHANGELOG.md) for released and unreleased changes.
 
 - [x] **Prepare a facilitator walkthrough.** The [pilot guide](PILOT.md) covers clean installation, capture, reviewed fixture replay, and a separate forwarding prototype session.
 - [x] **Prepare recruitment and evidence collection.** The [pilot guide](PILOT.md#recruitment-and-screening-copy) includes screening questions, an invitation, a session log, follow-up prompts, and the decision criteria.
-- [ ] **Recruit five developers with active webhook work.** Include developers who already use Stripe CLI, ngrok, or cURL. Done when each participant has a real integration task or a delivery they want to reproduce.
+- [ ] **Recruit five developers with active webhook work.** The public invitation is open. Include developers who already use Stripe CLI, ngrok, or cURL. Done when each participant has a real integration task or a delivery they want to reproduce. [Pilot invitation](https://github.com/DJJW26/hookline/issues/5)
 - [ ] **Run a two-week pilot.** Record the participant’s current workflow, install time, time to first capture, time from capture to replay, and where they switch back to another tool. Done when each session has an outcome and a concrete reason for any fallback.
 - [ ] **Check for repeat use.** Follow up about a second debugging session or a saved regression test. Done when the results record whether at least three participants reproduced a real issue and at least two reused Hookline or kept a test. Treat the counts as directional evidence.
 - [ ] **Choose one follow-up based on the pilot.** Favor fixture replay when users want to retain cases. Favor opt-in capture-and-forward when users repeatedly need traffic to reach their app immediately. If users return to existing tools, investigate their reasons before expanding the scope. Done when the next decision names the evidence behind it.
@@ -55,7 +55,7 @@ alongside the existing Go release.
 - [x] **Clear the reachable Go vulnerability findings.** The release compiler is Go 1.27.5. Windows and Linux-target scans found zero reachable vulnerabilities, and the Go 1.24.0 compatibility suite passed. [Verification record](FINDINGS.md#13-v040-release-blocker-rehearsal)
 - [x] **Rehearse the non-snapshot tagged build.** An isolated local v0.4.0 tag produced all six archives, SBOMs, checksums, and dated release notes. [Verification record](FINDINGS.md#13-v040-release-blocker-rehearsal)
 - [x] **Smoke-test the packaged Linux binary.** The Linux amd64 candidate passed archive verification, version, help, read-only inspection, and exact loopback fixture replay in a Linux container. [Verification record](FINDINGS.md#13-v040-release-blocker-rehearsal)
-- [ ] **Verify the next tagged build in GitHub Actions.** Confirm that native smoke tests and CI pass, attestations are generated, and the published release contains the verified artifacts.
+- [ ] **Verify the v0.4.0 tagged build in GitHub Actions.** The tag is pushed and the Go module install passed. Confirm that native smoke tests and CI pass, attestations are generated, and the published release contains the verified artifacts. [Tagged workflow](https://github.com/DJJW26/hookline/actions/runs/48862971006)
 
 ## 8. Close architecture audit follow-ups
 
