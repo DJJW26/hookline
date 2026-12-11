@@ -8,6 +8,7 @@ import (
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
 
+	"github.com/DJJW26/hookline/internal/replay"
 	"github.com/DJJW26/hookline/internal/style"
 )
 
@@ -29,12 +30,12 @@ func newInput(label, initial string) inputModel {
 }
 
 func (in *inputModel) Update(key tea.KeyMsg) (submit, cancel bool) {
-	switch key.String() {
-	case "enter":
+	switch matchKey(keyPrompts, key.String()).id {
+	case "submit":
 		return true, false
-	case "esc":
+	case "back":
 		return false, true
-	case "ctrl+u":
+	case "clear-input":
 		in.field.SetValue("")
 	default:
 		if key.Type == tea.KeySpace {
@@ -70,3 +71,73 @@ func (in inputModel) View(st style.Styles) string {
 }
 
 func blankLine(width int) string { return strings.Repeat(" ", max(0, width)) }
+
+func (m *Model) openTarget() {
+	m.mode = modeTarget
+	m.input = newInput("target", m.target)
+}
+
+func (m *Model) updateSearch(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
+	submit, cancel := m.input.Update(msg)
+	if !submit {
+		m.search = m.input.Value() // live filtering while typing
+		if cancel {
+			m.search = ""
+		}
+		m.visibleDirty = true
+	}
+	if submit || cancel {
+		m.closeInput(cancel)
+	}
+	return m, nil
+}
+
+func (m *Model) updateTarget(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
+	if m.targetSaving {
+		return m, nil
+	}
+	submit, cancel := m.input.Update(msg)
+	if cancel {
+		m.closeInput(true)
+	}
+	if !submit {
+		return m, nil
+	}
+	target := normalizeTarget(strings.TrimSpace(m.input.Value()))
+	if err := replay.ValidateTarget(target); err != nil {
+		return m, m.showToast(toastBad, "", err.Error())
+	}
+	return m.submitTarget(target)
+}
+
+func (m *Model) updateJSONPointer(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
+	submit, cancel := m.input.Update(msg)
+	if cancel {
+		m.closeInput(true)
+	}
+	if !submit {
+		return m, nil
+	}
+	sel := m.selection()
+	m.closeInput(false)
+	if sel == nil || sel.ID != m.jsonPointerID {
+		return m, m.showToast(toastWarn, "", "capture changed — reopen JSON Pointer copy")
+	}
+	return m, m.startExport(*sel, "JSON value", m.input.Value())
+}
+
+func (m *Model) closeInput(cancel bool) {
+	if cancel {
+		m.input = newInput(m.input.label, "")
+	}
+	m.mode = m.returnMode()
+}
+
+// normalizeTarget adds the http:// scheme when the user omitted it, so
+// "localhost:3000" works instead of failing at replay time.
+func normalizeTarget(t string) string {
+	if t != "" && !strings.Contains(t, "://") {
+		return "http://" + t
+	}
+	return t
+}

@@ -42,6 +42,31 @@ type historyClearedMsg struct {
 	err        error
 }
 
+func (m *Model) updateConfirm(action string) (tea.Model, tea.Cmd) {
+	switch action {
+	case "confirm":
+		m.mode = m.returnMode()
+		if m.clearing {
+			return m, nil
+		}
+		if m.batchReplay != nil {
+			m.replayCancel()
+		}
+		m.clearing = true
+		clearHistory := m.cfg.OnClear
+		if clearHistory == nil {
+			return m.finishClear(historyClearedMsg{generation: m.historyGeneration})
+		}
+		return m, func() tea.Msg {
+			gen, err := clearHistory()
+			return historyClearedMsg{generation: gen, err: err}
+		}
+	case "decline", "back":
+		m.mode = m.returnMode()
+	}
+	return m, nil
+}
+
 func (m *Model) finishClear(msg historyClearedMsg) (tea.Model, tea.Cmd) {
 	m.clearing = false
 	if msg.err != nil {
@@ -55,11 +80,13 @@ func (m *Model) finishClear(msg historyClearedMsg) (tea.Model, tea.Cmd) {
 
 func (m *Model) resetHistory(generation uint64) {
 	m.historyGeneration = generation
+	m.cfg.OlderHistory, m.historyLoading = nil, false
 	// Closing history also invalidates any editor callback that still holds a capture.
 	m.editorRevision++
 	if m.inlineEditor != nil {
-		m.mode, m.focus = modeNormal, m.inlineEditor.focus
-		m.inlineEditor = nil
+		m.closeBodyEditorOnClear()
+	} else if close := m.activeScreen().onClear; close != nil {
+		close(m)
 	}
 	m.items, m.itemBuffer, m.visibleItems = nil, nil, nil
 	m.itemHead, m.sessionBytes = 0, 0
@@ -68,14 +95,17 @@ func (m *Model) resetHistory(generation uint64) {
 	clear(m.searchCache)
 	m.searchCacheBytes = 0
 	clear(m.replayByID)
+	clear(m.replayAttempts)
+	if m.batchReplay != nil {
+		m.finishReplayBatch()
+	} else if m.replayCancel != nil {
+		m.replayCancel()
+	}
 	m.replayOrder = nil
 	clear(m.unsaved)
 	m.visibleDirty = true
 	m.pendingReplay, m.pending = nil, nil
 	m.draftVisible = false
-	if m.mode == modeDiff || m.mode == modeReplayConfirm || m.mode == modeDiscardDraft {
-		m.mode = modeNormal
-	}
 }
 
 func (m *Model) ingest(events []CaptureEvent, closed bool) tea.Cmd {

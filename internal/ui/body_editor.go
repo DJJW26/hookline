@@ -55,19 +55,44 @@ func (m *Model) openInlineEditor(d delivery.Delivery) tea.Cmd {
 }
 
 func (m *Model) resizeBodyEditor() {
-	if edit := m.inlineEditor; m.mode == modeBodyEditor && edit != nil {
+	if edit := m.inlineEditor; edit != nil {
 		edit.field.SetWidth(max(1, m.width-2))
 		edit.field.SetHeight(max(1, m.bodyHeight()-3))
 	}
 }
 
-func (m *Model) updateBodyEditor(key tea.KeyMsg) (tea.Model, tea.Cmd) {
+func (m *Model) updateBodyEditorField(msg tea.Msg) tea.Cmd {
+	var cmd tea.Cmd
+	if edit := m.inlineEditor; edit != nil {
+		edit.field, cmd = edit.field.Update(msg)
+	}
+	return cmd
+}
+
+func (m *Model) mouseBodyEditor(msg tea.MouseMsg, layout workspaceLayout) (tea.Model, tea.Cmd) {
+	// The full-width editor has a top border, a title, and a bottom border.
+	text := paneRect{x: 1, y: layout.bodyY + 2, w: m.width - 2, h: layout.bodyH - 3}
+	if m.inlineEditor != nil && text.contains(msg.X, msg.Y) {
+		return m, m.inlineEditor.scroll(msg.Button)
+	}
+	return m, nil
+}
+
+func (m *Model) closeBodyEditorOnClear() {
+	if edit := m.inlineEditor; edit != nil {
+		m.focus = edit.focus
+		m.inlineEditor = nil
+	}
+	m.dismissScreen()
+}
+
+func (m *Model) updateBodyEditor(key tea.KeyMsg, action string) (tea.Model, tea.Cmd) {
 	edit := m.inlineEditor
-	switch key.String() {
-	case "esc", "ctrl+s":
+	switch action {
+	case "back", "review-body":
 		m.inlineEditor = nil
 		m.mode, m.focus = m.returnMode(), edit.focus
-		if key.String() == "ctrl+s" {
+		if action == "review-body" {
 			value := edit.field.Value()
 			if edit.crlf {
 				value = strings.ReplaceAll(value, "\n", "\r\n")

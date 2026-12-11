@@ -40,6 +40,9 @@ type Delivery struct {
 	SrcIP          string `json:"src_ip,omitempty"`
 	ResponseStatus int    `json:"response_status"`
 	Truncated      bool   `json:"truncated,omitempty"`
+	// Forwarding marks captures made in forwarding mode. Their downstream
+	// response is sent to the caller, so ResponseStatus is unset.
+	Forwarding bool `json:"forwarding,omitempty"`
 }
 
 // NewID returns a unique identifier for a delivery, prefixed with the unix

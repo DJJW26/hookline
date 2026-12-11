@@ -31,18 +31,11 @@ func TestStopClosesNewConnectionsWithoutWaiting(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer conn.Close()
-	for deadline := time.Now().Add(time.Second); ; {
+	waitFor(t, time.Second, "accepting the idle connection", func() bool {
 		l.connMu.Lock()
-		tracked := len(l.newConns)
-		l.connMu.Unlock()
-		if tracked == 1 {
-			break
-		}
-		if time.Now().After(deadline) {
-			t.Fatal("server never accepted idle connection")
-		}
-		time.Sleep(time.Millisecond)
-	}
+		defer l.connMu.Unlock()
+		return len(l.newConns) == 1
+	})
 	ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
 	defer cancel()
 	if err := l.Stop(ctx); err != nil {
@@ -132,10 +125,7 @@ func TestCaptureUnusualMethodsAndPaths(t *testing.T) {
 		io.Copy(io.Discard, resp.Body)
 		resp.Body.Close()
 	}
-	deadline := time.Now().Add(3 * time.Second)
-	for col.len() < len(paths) && time.Now().Before(deadline) {
-		time.Sleep(20 * time.Millisecond)
-	}
+	waitFor(t, 3*time.Second, "capture callbacks", func() bool { return col.len() >= len(paths) })
 	if col.len() != len(paths) {
 		t.Fatalf("captured %d of %d", col.len(), len(paths))
 	}
@@ -171,10 +161,7 @@ func TestCaptureDuplicateAndCaseVariantHeaders(t *testing.T) {
 	}
 	io.Copy(io.Discard, resp.Body)
 	resp.Body.Close()
-	deadline := time.Now().Add(3 * time.Second)
-	for col.len() < 1 && time.Now().Before(deadline) {
-		time.Sleep(20 * time.Millisecond)
-	}
+	waitFor(t, 3*time.Second, "capture callbacks", func() bool { return col.len() >= 1 })
 	if col.len() != 1 {
 		t.Fatal("not captured")
 	}
@@ -198,8 +185,12 @@ func TestCaptureGzipBodyRoundTrip(t *testing.T) {
 
 	var gz bytes.Buffer
 	zw := gzip.NewWriter(&gz)
-	zw.Write([]byte(`{"compressed":true}`))
-	zw.Close()
+	if _, err := zw.Write([]byte(`{"compressed":true}`)); err != nil {
+		t.Fatal(err)
+	}
+	if err := zw.Close(); err != nil {
+		t.Fatal(err)
+	}
 
 	req, _ := http.NewRequest("POST", ln.URL()+"/gz", bytes.NewReader(gz.Bytes()))
 	req.Header.Set("Content-Encoding", "gzip")
@@ -210,10 +201,7 @@ func TestCaptureGzipBodyRoundTrip(t *testing.T) {
 	}
 	io.Copy(io.Discard, resp.Body)
 	resp.Body.Close()
-	deadline := time.Now().Add(3 * time.Second)
-	for col.len() < 1 && time.Now().Before(deadline) {
-		time.Sleep(20 * time.Millisecond)
-	}
+	waitFor(t, 3*time.Second, "capture callbacks", func() bool { return col.len() >= 1 })
 	if col.len() != 1 {
 		t.Fatal("not captured")
 	}
@@ -237,11 +225,15 @@ func TestCaptureChunkedBody(t *testing.T) {
 	defer func() { _ = ln.Stop(context.Background()) }()
 
 	pr, pw := io.Pipe()
+	defer pr.Close()
 	req, _ := http.NewRequest("POST", ln.URL()+"/chunked", pr)
 	go func() {
-		pw.Write([]byte(`{"chunked":`))
-		pw.Write([]byte(`true}`))
-		pw.Close()
+		if _, err := io.WriteString(pw, `{"chunked":`); err != nil {
+			_ = pw.CloseWithError(err)
+			return
+		}
+		_, err := io.WriteString(pw, `true}`)
+		_ = pw.CloseWithError(err)
 	}()
 	resp, err := http.DefaultClient.Do(req)
 	if err != nil {
@@ -249,10 +241,7 @@ func TestCaptureChunkedBody(t *testing.T) {
 	}
 	io.Copy(io.Discard, resp.Body)
 	resp.Body.Close()
-	deadline := time.Now().Add(3 * time.Second)
-	for col.len() < 1 && time.Now().Before(deadline) {
-		time.Sleep(20 * time.Millisecond)
-	}
+	waitFor(t, 3*time.Second, "capture callbacks", func() bool { return col.len() >= 1 })
 	if col.len() != 1 {
 		t.Fatal("not captured")
 	}
@@ -281,10 +270,7 @@ func TestBodyBoundaryExactAndOneOver(t *testing.T) {
 	}
 	post(int(cap))     // exactly at cap
 	post(int(cap) + 1) // one over
-	deadline := time.Now().Add(3 * time.Second)
-	for col.len() < 2 && time.Now().Before(deadline) {
-		time.Sleep(20 * time.Millisecond)
-	}
+	waitFor(t, 3*time.Second, "capture callbacks", func() bool { return col.len() >= 2 })
 	if col.len() != 2 {
 		t.Fatalf("captured %d of 2", col.len())
 	}
@@ -322,21 +308,27 @@ func TestConcurrentBurst200(t *testing.T) {
 		}(i)
 	}
 	wg.Wait()
-	deadline := time.Now().Add(5 * time.Second)
-	for col.len() < n && time.Now().Before(deadline) {
-		time.Sleep(25 * time.Millisecond)
-	}
+	waitFor(t, 5*time.Second, "capture callbacks", func() bool { return col.len() >= n })
 	if col.len() != n {
 		t.Errorf("captured %d of %d under concurrent burst", col.len(), n)
 	}
 }
 
 func TestStopUnderInFlightLoad(t *testing.T) {
-	ln, err := Start(Config{Port: 0})
+	firstCapture := make(chan struct{}, 1)
+	ln, err := Start(Config{Port: 0, OnDelivery: func(delivery.Delivery) {
+		select {
+		case firstCapture <- struct{}{}:
+		default:
+		}
+	}})
 	if err != nil {
 		t.Fatal(err)
 	}
+	defer func() { _ = ln.Stop(context.Background()) }()
+	finished := make(chan struct{})
 	go func() {
+		defer close(finished)
 		for i := 0; i < 50; i++ {
 			resp, err := http.Post(ln.URL()+"/drain", "application/json", strings.NewReader("{}"))
 			if err != nil {
@@ -346,10 +338,19 @@ func TestStopUnderInFlightLoad(t *testing.T) {
 			resp.Body.Close()
 		}
 	}()
-	time.Sleep(50 * time.Millisecond)
+	select {
+	case <-firstCapture:
+	case <-time.After(time.Second):
+		t.Fatal("request loop did not reach the listener")
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
 	if err := ln.Stop(ctx); err != nil {
 		t.Errorf("Stop under load: %v", err)
+	}
+	select {
+	case <-finished:
+	case <-ctx.Done():
+		t.Fatal("request loop did not stop")
 	}
 }

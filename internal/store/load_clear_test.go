@@ -9,20 +9,13 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"sync"
 	"testing"
 	"time"
 )
 
-// probeDelivery builds a delivery with a distinct, sortable ID.
-func probeDelivery(tag string, i int) (d struct {
-	ID  string
-	Tag string
-}) {
-	panic("unused")
-} // placeholder replaced below
-
-func TestProbeLoadLast10kPerformance(t *testing.T) {
+func TestLoadLast10kPerformance(t *testing.T) {
 	if testing.Short() {
 		t.Skip("perf probe skipped in -short mode")
 	}
@@ -73,7 +66,7 @@ func TestProbeLoadLast10kPerformance(t *testing.T) {
 	}
 }
 
-func TestProbeCorruptMiddleLinesPreserveOrderAcrossWrap(t *testing.T) {
+func TestCorruptMiddleLinesPreserveOrderAcrossWrap(t *testing.T) {
 	dir := t.TempDir()
 	s := mustOpen(t, dir)
 	if err := s.Append(mkDelivery(1)); err != nil {
@@ -105,19 +98,19 @@ func TestProbeCorruptMiddleLinesPreserveOrderAcrossWrap(t *testing.T) {
 	if err != nil {
 		t.Fatalf("LoadLast(3) error: %v", err)
 	}
-	if gotIDs := ids(got); !equalStrings(gotIDs, []string{"id-003", "id-004", "id-005"}) {
+	if gotIDs := ids(got); !slices.Equal(gotIDs, []string{"id-003", "id-004", "id-005"}) {
 		t.Errorf("LoadLast(3) IDs = %v, want [id-003 id-004 id-005]", gotIDs)
 	}
 	got, err = s.LoadLast(10)
 	if err != nil {
 		t.Fatalf("LoadLast(10) error: %v", err)
 	}
-	if gotIDs := ids(got); !equalStrings(gotIDs, []string{"id-001", "id-002", "id-003", "id-004", "id-005"}) {
+	if gotIDs := ids(got); !slices.Equal(gotIDs, []string{"id-001", "id-002", "id-003", "id-004", "id-005"}) {
 		t.Errorf("LoadLast(10) IDs = %v, want all five in order", gotIDs)
 	}
 }
 
-func TestProbeBodyExactlyMaxBodyBytesNotTruncated(t *testing.T) {
+func TestBodyExactlyMaxBodyBytesNotTruncated(t *testing.T) {
 	s := mustOpen(t, t.TempDir())
 	defer s.Close()
 	d := mkDelivery(1)
@@ -140,7 +133,7 @@ func TestProbeBodyExactlyMaxBodyBytesNotTruncated(t *testing.T) {
 	}
 }
 
-func TestProbeAppendAfterCloseErrors(t *testing.T) {
+func TestAppendAfterCloseErrors(t *testing.T) {
 	s := mustOpen(t, t.TempDir())
 	if err := s.Append(mkDelivery(1)); err != nil {
 		t.Fatalf("Append: %v", err)
@@ -164,7 +157,7 @@ func TestProbeAppendAfterCloseErrors(t *testing.T) {
 	}
 }
 
-func TestProbeConcurrentAppendAndClear(t *testing.T) {
+func TestConcurrentAppendAndClear(t *testing.T) {
 	dir := t.TempDir()
 	s := mustOpen(t, dir)
 	defer s.Close()
@@ -172,10 +165,12 @@ func TestProbeConcurrentAppendAndClear(t *testing.T) {
 	const workers = 8
 	const perWorker = 25
 	var wg sync.WaitGroup
+	start := make(chan struct{})
 	for w := 0; w < workers; w++ {
 		wg.Add(1)
 		go func(w int) {
 			defer wg.Done()
+			<-start
 			for i := 0; i < perWorker; i++ {
 				d := mkDelivery(w*1000 + i)
 				d.ID = fmt.Sprintf("race-%02d-%03d", w, i)
@@ -191,12 +186,13 @@ func TestProbeConcurrentAppendAndClear(t *testing.T) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			time.Sleep(2 * time.Millisecond)
+			<-start
 			if err := s.Clear(); err != nil {
 				t.Errorf("Clear: %v", err)
 			}
 		}()
 	}
+	close(start)
 	wg.Wait()
 
 	// Whatever the interleaving, the on-disk file must remain valid JSONL:

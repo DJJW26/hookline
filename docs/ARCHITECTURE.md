@@ -2,47 +2,56 @@
 
 This document describes the current source checkout. For the compact
 repository map and verification commands, see `AGENTS.md` at the
-repository root.
+repository root. Numeric defaults are maintained in the
+[source limits table](SOURCE.md#limits); the README describes v0.3.0.
 
 ## The one rule
 
-The CLI wires the listener, store, and UI together. `internal/ui` uses
+The CLI opens a session and connects it to the terminal UI.
+`internal/app` owns the listener, capture queue, history, and settings.
+Other in-repository front ends can use the same session without loading
+the terminal packages. `internal/ui` uses
 `style`, `delivery`, `replay`, `sign`, and `fixture`. The listener, store, and replay
 packages share the `delivery.Delivery` record. Replay calls `sign` when a
-provider is configured. The core packages depend on the Go standard
-library and each other, so they can be tested without a terminal.
+provider is configured. The core packages can be tested without a terminal.
 
 ## Packages
 
 | Package | Responsibility | Notes |
 |---|---|---|
+| `internal/app` | Session lifecycle and operations | Owns startup, capture events, replay, history, saved targets, and shutdown. |
 | `internal/delivery` | The shared `Delivery` record + body-kind sniffing | The contract type; bodies are `[]byte` (base64 in JSON) so binary round-trips |
-| `internal/listener` | HTTP capture server | 10 MiB capture cap. Successful captures get the configured HTTP status and an `X-Hookline-ID` header. |
-| `internal/store` | JSONL persistence | Flushes appended lines, skips torn records on load, caps saved bodies at 2 MiB, and rotates the active log. |
-| `internal/replay` | Resend + cURL export | Both paths filter transport-owned and connection-specific headers. Direct replay does not follow redirects and reads up to 16 KiB of the target response. |
-| `internal/sign` | Recompute replay signatures | Provider implementations sign the outgoing body and return the headers replay replaces. |
+| `internal/listener` | HTTP capture server | Bounded capture bodies. Admitted captures get an `X-Hookline-ID` and either the configured status or an opt-in loopback forwarding response. |
+| `internal/store` | JSONL persistence | Flushes appended lines, skips torn records on load, caps saved bodies, and rotates the active log. |
+| `internal/replay` | Replay jobs and cURL export | The engine bounds concurrent requests and queued jobs. Both paths filter transport-owned and connection-specific headers. |
+| `internal/httprequest` | Shared HTTP request rules | Replay and forwarding share base URL validation, captured path and query construction, and header filtering. |
+| `internal/sign` | Provider descriptors and replay signatures | Each descriptor owns its signature headers and the metadata eligible for fixture export. |
 | `internal/fixture` | Versioned regression fixtures | Builds a draft from a complete text capture, keeps selected metadata headers, and validates fixture files independently of history. |
 | `internal/style` | Theme roles, borders, glyphs, and highlighting | Theme registry (`dark`/`light`/`mono`) and `Styles` sheet. Wrapping combines word wrap and hard wrap. |
 | `internal/ui` | The Bubble Tea app | Elm-architecture model; owns layout, keys, modes |
-| `cmd/hookline` | CLI entry points | Normal startup validates flags, binds the port, opens history and config, and starts capture. `fixture replay` runs without the TUI or history store. |
+| `cmd/hookline` | CLI entry points | Validates flags, opens a session, and adapts its operations to the TUI. `fixture replay` runs without the TUI or history store. |
 
 ## Data flow of one webhook
 
-1. `cmd/hookline` starts the listener with an `OnDelivery` callback.
-2. The listener sets 5-second header, 30-second request read, 45-second
-   response write, and 60-second idle timeouts. It admits up to 64
-   requests at a time by default. Additional requests receive HTTP 503
+1. `app.Open` binds the listener before opening history. It starts the
+   bounded capture hub in `internal/capture` before serving requests.
+2. The listener sets header, request read, response write, and idle
+   timeouts. It admits a bounded number of concurrent requests. Additional requests receive HTTP 503
    with `Retry-After: 1` and are skipped before capture. An admitted
-   handler reads up to 10 MiB plus one byte to
+   handler reads up to the body cap plus one byte to
    detect truncation, copies the headers and incoming Host, assigns an ID,
-   and builds a `Delivery`. It writes the response to the HTTP server's
-   response buffer before invoking the callback. A body read error skips
-   capture and attempts an HTTP 400.
-3. The callback attempts `store.Append`, then pushes the delivery and save
-   outcome into a 1,024-slot channel without blocking for the UI. Queued
-   body backing arrays also have a combined 64 MiB budget. If either
+   and builds a `Delivery`. Once the hub admits it, the handler returns the
+   configured capture response or forwards to the [loopback target](SOURCE.md#local-forwarding-prototype)
+   and returns its bounded response. The hub checks both pending capture count and queued request bytes. If admission fails, the handler returns HTTP 503
+   with `Retry-After: 1`. A body read error attempts HTTP 400.
+3. The serial primary sink attempts `store.Append`, then pushes the delivery and save
+   outcome into a bounded channel without blocking for the UI. Queued
+   body backing arrays also have a combined byte budget. If either
    limit is hit, the callback counts a dropped live update. The status
-   bar reports dropped updates separately from failed saves.
+   bar reports dropped updates separately from failed saves. The HTTP
+   response confirms receipt. Optional sinks have independent, bounded
+   queues and report drops or failures through the hub. History clear
+   enters the primary queue as a barrier between accepted deliveries.
 4. The UI's `waitForDelivery` command waits for the first event and drains
    up to 32 captures into an ordered batch, releasing queue budget for
    each dequeue. `Update` prepends the captures
@@ -51,9 +60,9 @@ library and each other, so they can be tested without a terminal.
    UI applies that generation once, even when its first capture arrives
    before the clear result, and ignores older queued captures.
 5. `View` renders the frame. Detail content is cached by delivery, tab,
-   width, and replay state. The JSON Body preview is capped at 100 KiB and
+   width, and replay state. The JSON Body preview is capped and
    uses compact JSON when indentation would exceed the cap. The binary
-   Body preview displays up to 4 KiB. Larger Body and Raw previews use
+   Body preview displays a bounded prefix. Larger Body and Raw previews use
    a single background worker and discard results for stale preview keys
    or themes.
 
@@ -70,8 +79,14 @@ results to the model as messages from commands.
   take focus.
 - **Focus** travels between the delivery stream and inspector with Tab.
   Keys `1` to `4` directly open Body, Headers, Raw, and Response.
-- **Live history limits** (`app.go`). The UI retains up to 2,048 deliveries
-  and 256 MiB of request bodies. Older deliveries remain in JSONL history.
+- **Key bindings** live in the ordered action table in `internal/ui/keys.go`.
+  Each action declares where it applies. Dispatch, help, and footer hints
+  use those bindings, and the tests check for collisions within a scope.
+- **Screens** register scoped input, rendering, footer, and lifecycle behavior
+  in `internal/ui/screen.go`. The shared model retains capture selection,
+  edited drafts, workspace geometry, and command results across screens.
+- **Live history limits** (`app.go`). The UI bounds retained delivery count
+  and request body bytes. Older deliveries remain in JSONL history.
 - **Selection is by delivery ID, not index** (`list.go`): a burst of new
   deliveries shifts every index, but never yanks the selection.
 - **Layout** (`view.go`) uses a shared pane geometry for rendering and
@@ -81,13 +96,12 @@ results to the model as messages from commands.
 - **Timestamps are date-aware** (`format.go` `dayTime`): today renders
   `15:04:05`, this week `Mon 15:04`, older `Jan 02 15:04` — the row math
   measures the rendered width, since it varies by age.
-- **Replay memory** (`app.go`): the UI remembers the last outcome for
-  up to 64 deliveries. Updating an existing outcome refreshes its
-  recency. Adding a new outcome at capacity evicts the oldest one.
-  List rows carry a replay status badge, and the detail pane's response tab
-  shows the target's actual answer (status, latency, target,
-  response-body head) instead of only the auto-response. Replay toasts
-  are colored by status class (≥400 bad, ≥300 warn, else good).
+- **Replay results**: a session owns one engine with bounded active and waiting
+  job slots. The TUI starts one job at a time and applies a deadline
+  including queue time. Esc in the workspace cancels the
+  in-flight job. The most recent response body is cached in memory for
+  a bounded number of deliveries. The Response tab shows bounded recent attempts
+  per delivery, including restored metadata after restart or paging.
 - **Footer** separates activity and notices from contextual key hints.
   The activity spinner and scroll marker advance at up to 12 ticks per
   second while active. Reduced motion shows static indicators.
@@ -110,12 +124,19 @@ Cancelling keeps the previous draft. The latest revision is always
 compared with the captured body. Non-loopback sends
 require uppercase `Y`. A transport error keeps the draft available for retry.
 The original delivery's Response tab shows the latest replay result.
+The engine connects directly to the reviewed target and preserves response
+bytes. It uses explicit connection timeouts and stops at the first response
+on redirects.
+HTTP replay and cURL export share URL and header preparation. A remote
+approval consumes the prepared request shown in the TUI. Provider
+timestamps are generated when the engine sends the request.
 
 ### Runtime settings
 
 The settings overlay shows the active target, palette, capture status,
-signer, and motion preference. Only the replay target is written to
-`config.json`. The listener loads the status once at the start of each
+signer, and motion preference. Changes save the corresponding non-secret
+preferences to `config.json`; launch-only overrides remain session-local.
+See the [configuration contract](SOURCE.md#configuration) for precedence. The listener loads the status once at the start of each
 request and uses that same value for its response and capture record.
 Replay commands take a snapshot of their target and signer. A target,
 provider, or secret change invalidates an unconfirmed remote send.
@@ -163,22 +184,36 @@ One JSON object per line in `hookline.jsonl` (bodies base64 via
 `encoding/json`'s native `[]byte` handling):
 
 ```jsonl
-{"id":"1792864078120-b13cd17867ae","ts":"2026-10-24T23:17:58.12+05:30","method":"POST","path":"/e2e/hook","query":"src=test","headers":{"Content-Type":["application/json"],"Host":["127.0.0.1:4040"]},"body_b64":"eyJldmVudCI6InBheW1lbnQuc3VjY2VlZGVkIn0=","src_ip":"127.0.0.1","response_status":200}
+{"v":1,"type":"capture","id":"1792864078120-b13cd17867ae","ts":"2026-10-24T23:17:58.12+05:30","method":"POST","path":"/e2e/hook","query":"src=test","headers":{"Content-Type":["application/json"],"Host":["127.0.0.1:4040"]},"body_b64":"eyJldmVudCI6InBheW1lbnQuc3VjY2VlZGVkIn0=","src_ip":"127.0.0.1","response_status":200}
 ```
 
-Appends flush the Go buffer per line. `LoadLast(n)` scans the active file
-through a ring buffer and skips corrupt or torn lines. Startup loads up
-to 200 records. `Clear` truncates the active log through a separate write
+Appends flush the Go buffer per line. The store holds an exclusive
+data-directory lease until it closes. `LoadLast(n)` reads backward in
+fixed-size chunks, skipping corrupt or torn lines. Startup reads a bounded suffix of
+active history and loads recent records. The `b` key loads
+pages of older deliveries across active history and retained
+backups. Pagination uses file identity and offsets from the startup
+snapshot. Clear invalidates that snapshot.
+`Clear` truncates the active log through a separate write
 handle to support Windows append-mode rules. `--fresh` renames the active
 log after binding the port. The name uses
 `hookline-YYYYMMDD-HHMMSS.jsonl` with a sequence suffix for repeated
-rotations in the same second. Hookline creates the replacement active
+rotations in the same second. The store also rotates automatically before
+the active log exceeds its configured byte limit. Hookline creates the replacement active
 log before pruning generated backups to the configured retention count
-(five by default). If replacement fails after the rename, the error
+(see the source limits table). If replacement fails after the rename, the error
 identifies the backup containing the previous active history.
 On Unix, new history directories and files use `0700` and `0600`,
 respectively. Opening history tightens group and other permissions on the
-active file. Existing directory and legacy backup modes are retained.
+active file and generated backups. Existing directory modes are retained.
+Capture records carry `v: 1` and `type: "capture"`. Replay records carry
+`v: 1`, `type: "replay"`, and a delivery ID, completion time, HTTP status
+and timing or a general failure category. Only the live session retains
+the replay destination and response body. Unversioned captures remain
+readable. The reader skips unknown record types for supported
+versions and reports unsupported versions explicitly. The optional
+`headers_b64_v1` field preserves header bytes that JSON strings cannot
+round-trip.
 The optional `truncated` flag marks partial bodies, and `force_query`
 preserves a bare query delimiter. The replay target, when set, is stored
 separately in `config.json` and can be cleared from the target prompt.
@@ -186,7 +221,8 @@ separately in `config.json` and can be cleared from the target prompt.
 Version 1 fixture files use an independent JSON object with `version`,
 `method`, `path`, and a required string `body`. Optional fields preserve
 the raw query, a bare query delimiter, and selected headers. The decoder
-rejects a missing or null body. An empty string explicitly encodes zero
+rejects invalid HTTP header names or values and a missing or null body.
+An empty string explicitly encodes zero
 body bytes. Saving creates a new file after review and preserves existing
 files. See the [fixture recipe](RECIPES.md#webhook-regression-fixtures)
 for the loopback replay command.
@@ -207,22 +243,32 @@ for the loopback replay command.
 - **Race detector**: `go test -race` is the CI's job (needs cgo, not
   present on every dev box); the design keeps the UI single-goroutine
   (Bubble Tea serializes `Update`) and the store mutex-protected.
+- **Fuzzing**: parser targets exercise terminal escaping and wrapping,
+  fixture JSON, replay formatting, editor arguments, body previews, form
+  decoding, and history reads. Pull requests run short fuzz jobs, and a
+  weekly workflow runs them longer.
 
 ## Extension points
 
 - **New theme**: add a `Theme` value + `Register` call in
   `internal/style/theme.go`. Nothing else changes.
-- **New detail tab**: add to `detailTabs`, render in
-  `detail.renderBody`, wire a key in `keys.go` help table.
-- **New signer**: register a provider in `internal/sign/sign.go`. Keep the
-  provider-specific signing input and headers there, and add a fixed
-  signature vector and a replay test.
-- **New core consumer**: use `listener.Start` with an `OnDelivery`
-  callback and give the caller its own persistence and output wiring.
+- **New detail tab**: add one entry to `detailTabs` with labels, a
+  renderer, and a predicate for previews that need background work.
+  Tab order drives numeric shortcuts and navigation.
+- **New body presentation**: add a `bodyRenderers` entry with its label,
+  external editor suffix, and renderer. Extend classification and its
+  precedence tests in `internal/delivery` when a new body kind is needed.
+- **New signer**: add a descriptor in `internal/sign/sign.go` with its
+  signature headers and the metadata eligible for fixture drafts. The
+  signer receives the final method, URL, filtered headers, body, and
+  signing time. Add a fixed signature vector and a replay test.
+- **New core consumer**: use `app.Open` to reuse capture admission,
+  history, events, and shutdown. Use `listener.Start` for standalone HTTP
+  capture with a caller-owned sink.
 
 ## Scope
 
 The UI uses Bubble Tea v1, with program setup in the CLI. Hookline starts
 one listener per process. The fixture replay command supports local
-regression tests. Plans for live forwarding depend on the pilot.
-[Workplan](WORKPLAN.md)
+regression tests. The source build includes opt-in loopback forwarding
+for evaluation in the pilot. [Forwarding guide](SOURCE.md#local-forwarding-prototype) · [Workplan](WORKPLAN.md)

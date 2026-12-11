@@ -63,7 +63,7 @@ func TestServerWideOptionsPreservesTargetAndCapturesHost(t *testing.T) {
 		t.Fatalf("unexpected capture: %+v", captured)
 	}
 	target := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		_, _ = fmt.Fprintf(w, "%s %s %s", r.Method, r.RequestURI, r.Host)
+		_, _ = fmt.Fprintf(w, "%s %s %s", r.Method, r.RequestURI, r.Host) // #nosec G705 -- The loopback test echoes request fields for byte-for-byte assertions.
 	}))
 	target.Config.DisableGeneralOptionsHandler = true
 	target.Start()
@@ -119,7 +119,7 @@ func TestBareQuerySurvivesCaptureHistoryAndReplay(t *testing.T) {
 	}
 
 	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		_, _ = io.WriteString(w, r.RequestURI)
+		_, _ = io.WriteString(w, r.RequestURI) // #nosec G705 -- The loopback test echoes the request URI for assertions.
 	}))
 	defer target.Close()
 	res, err := Do(ctx, target.URL, saved[0])

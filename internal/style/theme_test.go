@@ -16,6 +16,7 @@ func forceTrueColor(t *testing.T) {
 }
 
 func TestLookup(t *testing.T) {
+	t.Parallel()
 	for _, id := range []string{"dark", "light", "mono"} {
 		th, err := Lookup(id)
 		if err != nil {
@@ -31,6 +32,7 @@ func TestLookup(t *testing.T) {
 }
 
 func TestIDsIncludeBuiltins(t *testing.T) {
+	t.Parallel()
 	ids := IDs()
 	for _, want := range []string{"dark", "light", "mono"} {
 		found := false
@@ -46,6 +48,7 @@ func TestIDsIncludeBuiltins(t *testing.T) {
 }
 
 func TestDetect(t *testing.T) {
+	t.Parallel()
 	if _, err := Detect("auto"); err != nil {
 		t.Errorf("Detect(auto) error: %v", err)
 	}
@@ -59,6 +62,7 @@ func TestDetect(t *testing.T) {
 }
 
 func TestNewStylesBuildsAllThemes(t *testing.T) {
+	t.Parallel()
 	for _, id := range IDs() {
 		th, err := Lookup(id)
 		if err != nil {
@@ -75,6 +79,7 @@ func TestNewStylesBuildsAllThemes(t *testing.T) {
 }
 
 func TestMethodKnownAndUnknown(t *testing.T) {
+	t.Parallel()
 	forceTrueColor(t)
 	s := New(mustLookup(t, "dark"))
 	if got := s.Method("GET"); got.String() == s.Method("FANCY").String() {

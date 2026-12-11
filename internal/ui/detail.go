@@ -17,8 +17,28 @@ import (
 	"github.com/DJJW26/hookline/internal/style"
 )
 
-// Detail pane tabs, in order. Users switch with 1-4 / h / l.
-var detailTabs = []string{"body", "headers", "raw", "response"}
+// inspectorTab describes rendering, labels and asynchronous work in one place.
+// The order also determines numeric shortcuts and h/l navigation.
+type inspectorTab struct {
+	id, label, short string
+	render           func(*detailModel, style.Styles, *delivery.Delivery, *replayInfo, int) string
+	expensive        func(*delivery.Delivery, *replayInfo) bool
+}
+
+var detailTabs = []inspectorTab{
+	{"body", "Body", "Body", func(d *detailModel, st style.Styles, sel *delivery.Delivery, _ *replayInfo, width int) string {
+		return d.renderBodyTab(st, sel, width)
+	}, capturedBodyExpensive},
+	{"headers", "Headers", "Headers", func(_ *detailModel, st style.Styles, sel *delivery.Delivery, _ *replayInfo, width int) string {
+		return renderHeadersTab(st, sel, width)
+	}, headersExpensive},
+	{"raw", "Raw", "Raw", func(_ *detailModel, st style.Styles, sel *delivery.Delivery, _ *replayInfo, width int) string {
+		return boundedText(st, sel.Body, width)
+	}, capturedBodyExpensive},
+	{"response", "Response", "Reply", func(_ *detailModel, st style.Styles, sel *delivery.Delivery, replayed *replayInfo, width int) string {
+		return renderResponseTab(st, sel, replayed, width)
+	}, replayBodyExpensive},
+}
 
 // maxRenderBytes caps how much of a body is rendered per frame; larger
 // bodies render their head plus a notice. Keeps 5 MB payloads from ever
@@ -109,7 +129,7 @@ func (d detailModel) View(st style.Styles, sel *delivery.Delivery, replayed *rep
 	if sel != nil {
 		key := d.renderKey(sel, replayed, inner)
 		if d.cacheKey != key {
-			if len(sel.Body) >= asyncPreviewBytes && (d.tab == 0 || d.tab == 2) {
+			if expensivePreview(sel, replayed, d.tab) {
 				d.cacheKey, d.cache = key, st.Note.Render("Preparing preview…")
 			} else {
 				// Prepare manually assembled state locally so a preview never
@@ -122,12 +142,12 @@ func (d detailModel) View(st style.Styles, sel *delivery.Delivery, replayed *rep
 	if sel != nil {
 		title = paneTitle(st, title, detailNote(st, sel), inner)
 	}
-	labels := []string{"Body", "Headers", "Raw", "Response"}
-	if inner < 44 {
-		labels[3] = "Reply"
-	}
 	var tabs []string
-	for i, label := range labels {
+	for i, tab := range detailTabs {
+		label := tab.label
+		if inner < 44 {
+			label = tab.short
+		}
 		name := fmt.Sprintf("%d %s", i+1, label)
 		if i == d.tab {
 			tabs = append(tabs, st.TabActive.Render("["+name+"]"))
@@ -173,9 +193,12 @@ func detailStatus(st style.Styles, sel *delivery.Delivery, replayed *replayInfo)
 		return ""
 	}
 	capture := st.RowDim.Render("Capture ") + st.StatusStyle(sel.ResponseStatus).Render(fmt.Sprintf("[%d]", sel.ResponseStatus))
+	if sel.Forwarding {
+		capture = st.RowDim.Render("Forwarding")
+	}
 	size := st.RowDim.Render(strings.TrimSpace(strings.ToUpper(kindLabel(*sel)) + " " + humanSize(sel.Size())))
 	result := " " + size + "  " + capture
-	if replayed != nil {
+	if replayed != nil && replayed.res.StatusCode != 0 {
 		code := replayed.res.StatusCode
 		badge := st.StatusStyle(code).Render(fmt.Sprintf("[%d]", code))
 		duration := st.RowDim.Render(replayed.res.Duration.Round(time.Millisecond).String())
@@ -203,24 +226,19 @@ func (d *detailModel) renderBody(st style.Styles, sel *delivery.Delivery, replay
 	if key == d.cacheKey {
 		return d.cache
 	}
-	var content string
-	switch d.tab {
-	case 0:
-		content = d.renderBodyTab(st, sel, width)
-	case 1:
-		content = renderHeadersTab(st, sel, width)
-	case 2:
-		content = boundedText(st, sel.Body, width)
-	default:
-		content = renderResponseTab(st, sel, replayed, width)
-	}
+	content := detailTabs[d.tab].render(d, st, sel, replayed, width)
 	d.cacheKey = key
 	d.cache = content
 	return content
 }
 
 func (d *detailModel) renderKey(sel *delivery.Delivery, replayed *replayInfo, width int) string {
-	return fmt.Sprintf("%s|%d|%d|%v", sel.ID, d.tab, width, replayed != nil)
+	key := fmt.Sprintf("%s|%d|%d", sel.ID, d.tab, width)
+	if replayed != nil {
+		key += fmt.Sprintf("|%p|%d|%d|%s|%s", replayed.res.Body, len(replayed.res.Body), replayed.res.StatusCode, replayed.res.Duration, replayed.target)
+		key += fmt.Sprintf("|%p|%d|%s", replayed.attempts, len(replayed.attempts), replayed.batchFailure)
+	}
+	return key
 }
 
 // renderBodyTab renders the body tab with a bounded JSON preview.
@@ -229,31 +247,7 @@ func (d *detailModel) renderBodyTab(st style.Styles, sel *delivery.Delivery, wid
 	if sel.Truncated {
 		b.WriteString(st.Note.Render("body was truncated") + "\n")
 	}
-	switch sel.Kind() {
-	case delivery.KindEmpty:
-		b.WriteString(st.Empty.Render("(empty body)"))
-	case delivery.KindJSON:
-		preview := d.prettyJSON(sel)
-		if preview.valid {
-			b.WriteString(st.JSONPretty(preview.text, width))
-		} else {
-			b.WriteString(st.Plain([]byte(preview.text), width))
-		}
-		if len(sel.Body) > maxRenderBytes {
-			b.WriteString("\n" + st.Note.Render("… showing the start — y copies the full body"))
-		} else if preview.valid && preview.compact {
-			b.WriteString("\n" + st.Note.Render("indentation exceeds the preview limit"))
-		}
-	case delivery.KindForm:
-		b.WriteString(st.Form(formPairs(previewHead(sel.Body)), width))
-		if len(sel.Body) > maxRenderBytes {
-			b.WriteString("\n" + st.Note.Render("… showing the start — y copies the full body"))
-		}
-	case delivery.KindBinary:
-		b.WriteString(st.HexDump(sel.Body, width))
-	default:
-		b.WriteString(boundedText(st, sel.Body, width))
-	}
+	b.WriteString(rendererFor(sel.Kind()).render(d, st, sel, width))
 	return b.String()
 }
 
@@ -379,8 +373,20 @@ func renderResponseTab(st style.Styles, sel *delivery.Delivery, replayed *replay
 	auto := "hookline replied " +
 		st.StatusStyle(sel.ResponseStatus).Render(fmt.Sprintf("%d", sel.ResponseStatus)) +
 		st.PanelNote.Render("  (auto-response; configure with --status)")
+	captureNote := fmt.Sprintf("(auto-response was %d)", sel.ResponseStatus)
+	if sel.Forwarding {
+		captureNote = "Forwarding mode · check the caller for the response"
+		auto = st.PanelNote.Render(captureNote)
+	}
 	if replayed == nil {
 		return auto + "\n" + st.Empty.Render("press r to replay — the target's answer lands here")
+	}
+	attempts := renderReplayAttempts(st, replayed.attempts, width)
+	if replayed.res.StatusCode == 0 {
+		if replayed.batchFailure != "" {
+			auto += "\n" + st.Note.Render("Batch replay: "+replayed.batchFailure)
+		}
+		return auto + attempts
 	}
 
 	head := previewJSON(replayed.res.Body)
@@ -391,8 +397,9 @@ func renderResponseTab(st style.Styles, sel *delivery.Delivery, replayed *replay
 		bodyText = st.Plain([]byte(head.text), width)
 	}
 	code := st.StatusStyle(replayed.res.StatusCode).Render(fmt.Sprintf("%d", replayed.res.StatusCode))
-	summary := "replay → " + code +
-		st.PanelNote.Render(fmt.Sprintf("  %s in %s", style.EscapeInline(strings.TrimPrefix(replayed.target, "http://")), replayed.res.Duration.Round(time.Millisecond)))
+	target := style.EscapeInline(strings.TrimPrefix(replayed.target, "http://"))
+	timing := strings.TrimSpace(target + " in " + replayed.res.Duration.Round(time.Millisecond).String())
+	summary := "replay → " + code + st.PanelNote.Render("  "+timing)
 	return summary + "\n" + bodyText + "\n" +
-		st.PanelNote.Render("(auto-response was "+fmt.Sprintf("%d", sel.ResponseStatus)+")")
+		st.PanelNote.Render(captureNote) + attempts
 }

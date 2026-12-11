@@ -9,6 +9,7 @@ import (
 // a delivery renders and whether cURL export inlines the body.
 
 func TestKindSniffEdges(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		name string
 		ct   string
@@ -39,6 +40,7 @@ func TestKindSniffEdges(t *testing.T) {
 }
 
 func TestKindInvalidUTF8IsBinary(t *testing.T) {
+	t.Parallel()
 	// No control bytes, but invalid UTF-8: must classify as binary so
 	// string conversions (cURL export) never corrupt it.
 	d := Delivery{Body: []byte{'o', 'k', 0xC3, 0x28}}
@@ -48,6 +50,7 @@ func TestKindInvalidUTF8IsBinary(t *testing.T) {
 }
 
 func TestKindHandlesRuneAcrossSniffBoundary(t *testing.T) {
+	t.Parallel()
 	prefix := strings.Repeat("x", 511)
 	for _, tc := range []struct {
 		tail string
@@ -66,6 +69,7 @@ func TestKindHandlesRuneAcrossSniffBoundary(t *testing.T) {
 }
 
 func TestURLJoinsQuery(t *testing.T) {
+	t.Parallel()
 	d := Delivery{Path: "/a/b", Query: "x=1&x=2"}
 	if got := d.URL(); got != "/a/b?x=1&x=2" {
 		t.Errorf("URL() = %q", got)
@@ -77,6 +81,7 @@ func TestURLJoinsQuery(t *testing.T) {
 }
 
 func TestNewIDUniqueWithTimestampPrefix(t *testing.T) {
+	t.Parallel()
 	ids := make(map[string]bool, 100)
 	for i := 0; i < 100; i++ {
 		id := NewID()
@@ -93,6 +98,7 @@ func TestNewIDUniqueWithTimestampPrefix(t *testing.T) {
 }
 
 func TestContentTypeCaseInsensitive(t *testing.T) {
+	t.Parallel()
 	d := Delivery{Headers: map[string][]string{"content-TYPE": {"Application/JSON"}}}
 	if got := d.ContentType(); got != "Application/JSON" {
 		t.Errorf("ContentType() = %q", got)

@@ -26,7 +26,7 @@ func TestAppendAfterUnterminatedHistory(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			dir := t.TempDir()
 			contents := "{\"id\":\"old\"}\n" + tc.tail
-			if err := os.WriteFile(filepath.Join(dir, fileName), []byte(contents), 0o644); err != nil {
+			if err := os.WriteFile(filepath.Join(dir, fileName), []byte(contents), 0o600); err != nil {
 				t.Fatal(err)
 			}
 			s := mustOpen(t, dir)
@@ -46,7 +46,7 @@ func TestRotateWithinOneSecondRetainsNewestBackups(t *testing.T) {
 	s := mustOpen(t, t.TempDir())
 	defer s.Close()
 	now := time.Date(2026, time.November, 27, 16, 0, 0, 0, time.UTC)
-	if err := os.WriteFile(filepath.Join(filepath.Dir(s.path), "hookline-20261127-160000_00000000000000000100"), nil, 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(filepath.Dir(s.path), "hookline-20261127-160000_00000000000000000100"), nil, 0o600); err != nil {
 		t.Fatal(err)
 	}
 	var backups []string
@@ -118,6 +118,34 @@ func TestRotatePrunesOnlyGeneratedBackups(t *testing.T) {
 		if err != nil || string(content) != "manual backup" {
 			t.Fatalf("manual backup %s changed: %q, %v", name, content, err)
 		}
+	}
+}
+
+func TestRotateKeepsLatestBackupWhenClockMovesBackwards(t *testing.T) {
+	s := mustOpen(t, t.TempDir())
+	defer s.Close()
+	now := time.Date(2026, time.November, 28, 16, 0, 0, 0, time.UTC)
+	olderBackup, err := s.rotate(1, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Append(mkDelivery(1)); err != nil {
+		t.Fatal(err)
+	}
+	newestBackup, err := s.rotate(1, now.Add(-time.Hour))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(olderBackup); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("older backup was not pruned: %v", err)
+	}
+	contents, err := os.ReadFile(newestBackup)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var d delivery.Delivery
+	if err := json.Unmarshal(contents, &d); err != nil || d.ID != mkDelivery(1).ID {
+		t.Fatalf("newest backup did not retain the delivery: %q, %v", contents, err)
 	}
 }
 
@@ -219,7 +247,7 @@ func TestClearRefusesToTruncateDifferentFile(t *testing.T) {
 	// This exercises a replaced path on Windows too, where the OS can deny
 	// renaming the open history file itself.
 	s.path = filepath.Join(dir, "replacement.jsonl")
-	if err := os.WriteFile(s.path, []byte("replacement"), 0o644); err != nil {
+	if err := os.WriteFile(s.path, []byte("replacement"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	if err := s.Clear(); err == nil || !strings.Contains(err.Error(), "history file was replaced") {
@@ -259,7 +287,7 @@ func TestLoadLastSkipsCorruptInteriorLines(t *testing.T) {
 	}
 	lines := strings.SplitN(string(raw), "\n", 3)
 	lines[1] = "{corrupt middle"
-	if err := os.WriteFile(path, []byte(strings.Join(lines, "\n")), 0o644); err != nil {
+	if err := os.WriteFile(path, []byte(strings.Join(lines, "\n")), 0o600); err != nil { // #nosec G703 -- The test rewrites its own history fixture.
 		t.Fatal(err)
 	}
 	s2, err := Open(dir)

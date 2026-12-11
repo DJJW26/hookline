@@ -42,7 +42,7 @@ func (m *Model) busyLabel() string {
 }
 
 func (m *Model) scheduleMotion() tea.Cmd {
-	if m.cfg.ReduceMotion || m.motion.scheduled || m.busyLabel() == "" && m.motion.positionFrames == 0 {
+	if m.runtime.ReduceMotion || m.motion.scheduled || m.busyLabel() == "" && m.motion.positionFrames == 0 {
 		return nil
 	}
 	m.motion.scheduled = true
@@ -54,7 +54,7 @@ func (m *Model) scheduleMotion() tea.Cmd {
 
 func (m *Model) advanceMotion() tea.Cmd {
 	m.motion.scheduled = false
-	if m.cfg.ReduceMotion {
+	if m.runtime.ReduceMotion {
 		return nil
 	}
 	if m.busyLabel() != "" {
@@ -75,20 +75,20 @@ func (m *Model) advanceMotion() tea.Cmd {
 
 func (m *Model) motionLabel() string {
 	label := m.busyLabel()
-	if label == "" || m.cfg.ReduceMotion || m.motion.spinner.ID() == 0 {
+	if label == "" || m.runtime.ReduceMotion || m.motion.spinner.ID() == 0 {
 		return label
 	}
 	return m.motion.spinner.View() + " " + label
 }
 
 func (m *Model) startPositionMotion(from float64) {
-	if !m.cfg.ReduceMotion {
+	if !m.runtime.ReduceMotion {
 		m.motion.position, m.motion.velocity, m.motion.positionFrames = from, 0, 3
 	}
 }
 
 func (m *Model) positionMarker(progress float64) string {
-	if m.motion.positionFrames > 0 && !m.cfg.ReduceMotion {
+	if m.motion.positionFrames > 0 && !m.runtime.ReduceMotion {
 		progress = m.motion.position
 	}
 	const width = 7

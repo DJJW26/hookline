@@ -70,18 +70,7 @@ func formPairs(body []byte) [][2]string {
 	return pairs
 }
 
-// kindLabel is the one-character body-kind tag shown in list rows.
+// kindLabel is the body-kind tag shown in list rows.
 func kindLabel(d delivery.Delivery) string {
-	switch d.Kind() {
-	case delivery.KindJSON:
-		return "json"
-	case delivery.KindForm:
-		return "form"
-	case delivery.KindBinary:
-		return "bin"
-	case delivery.KindText:
-		return "text"
-	default:
-		return ""
-	}
+	return rendererFor(d.Kind()).label
 }

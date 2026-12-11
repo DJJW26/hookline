@@ -15,6 +15,9 @@ builds:
     goarch:
       - amd64
       - arm64
+    flags:
+      - -trimpath
+    mod_timestamp: "{{ .CommitTimestamp }}"
     ldflags:
       - -s -w
       - -X main.version=v{{ .Version }}
@@ -28,12 +31,26 @@ archives:
         formats:
           - zip
     files:
-      - README.md
-      - LICENSE
-      - docs/ARCHITECTURE.md
-      - docs/RECIPES.md
-      - docs/WORKPLAN.md
-      - docs/demo.gif
+      - src: README.md
+        info: &archive_file_info
+          owner: root
+          group: root
+          mtime: "{{ .CommitDate }}"
+          mode: 0644
+      - src: LICENSE
+        info: *archive_file_info
+      - src: docs/ARCHITECTURE.md
+        info: *archive_file_info
+      - src: docs/RECIPES.md
+        info: *archive_file_info
+      - src: docs/demo.gif
+        info: *archive_file_info
+
+sboms:
+  - artifacts: archive
+    documents:
+      - "{{ .ArtifactName }}.spdx.json"
+    args: ["$artifact", "--output", "spdx-json=$document"]
 
 checksum:
   algorithm: sha256

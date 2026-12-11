@@ -31,9 +31,8 @@ func copyText(s string, what string) tea.Cmd {
 	if external := strings.TrimSpace(os.Getenv(clipSeqEnv)); external != "" {
 		return runExternalClip(external, s, what)
 	}
-	seq := fmt.Sprintf("\x1b]52;c;%s\x07", base64.StdEncoding.EncodeToString([]byte(s)))
 	return func() tea.Msg {
-		return oscMsg(seq)
+		return osc52(s)
 	}
 }
 
@@ -44,12 +43,19 @@ type clipDoneMsg struct {
 
 func runExternalClip(command, s, what string) tea.Cmd {
 	return func() tea.Msg {
-		fields := strings.Fields(command)
-		cmd := exec.Command(fields[0], fields[1:]...)
+		fields, err := editorArgs(command)
+		if err != nil {
+			return clipDoneMsg{err: fmt.Errorf("clipboard command: %w", err), what: what}
+		}
+		cmd := exec.Command(fields[0], fields[1:]...) // #nosec G204 -- The command comes from the operator or platform defaults and the payload is sent on stdin.
 		cmd.Stdin = strings.NewReader(s)
 		if err := cmd.Run(); err != nil {
 			return clipDoneMsg{err: fmt.Errorf("%s: %w", command, err), what: what}
 		}
 		return clipDoneMsg{what: what}
 	}
+}
+
+func osc52(s string) oscMsg {
+	return oscMsg(fmt.Sprintf("\x1b]52;c;%s\x07", base64.StdEncoding.EncodeToString([]byte(s))))
 }

@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"testing"
 	"time"
 
@@ -78,7 +79,7 @@ func TestLoadLast(t *testing.T) {
 		if len(want) == 0 {
 			want = []string{}
 		}
-		if gotIDs := ids(got); !equalStrings(gotIDs, want) {
+		if gotIDs := ids(got); !slices.Equal(gotIDs, want) {
 			t.Errorf("LoadLast(%d) IDs = %v, want %v", tc.n, gotIDs, want)
 		}
 	}
@@ -118,7 +119,7 @@ func TestAppendTruncatesLargeBody(t *testing.T) {
 // simulate corruption.
 func appendRaw(t *testing.T, dir, line string) {
 	t.Helper()
-	f, err := os.OpenFile(filepath.Join(dir, fileName), os.O_APPEND|os.O_WRONLY, 0o644)
+	f, err := os.OpenFile(filepath.Join(dir, fileName), os.O_APPEND|os.O_WRONLY, 0)
 	if err != nil {
 		t.Fatalf("open raw file: %v", err)
 	}
@@ -159,7 +160,7 @@ func TestLoadLastSkipsCorruptLines(t *testing.T) {
 	if err != nil {
 		t.Fatalf("LoadLast error: %v", err)
 	}
-	if gotIDs := ids(got); !equalStrings(gotIDs, []string{"id-001", "id-002"}) {
+	if gotIDs := ids(got); !slices.Equal(gotIDs, []string{"id-001", "id-002"}) {
 		t.Errorf("LoadLast IDs = %v, want [id-001 id-002]", gotIDs)
 	}
 }
@@ -190,20 +191,7 @@ func TestClear(t *testing.T) {
 	if err != nil {
 		t.Fatalf("LoadLast error: %v", err)
 	}
-	if gotIDs := ids(got); !equalStrings(gotIDs, []string{"id-009"}) {
+	if gotIDs := ids(got); !slices.Equal(gotIDs, []string{"id-009"}) {
 		t.Errorf("LoadLast after re-append IDs = %v, want [id-009]", gotIDs)
 	}
-}
-
-// equalStrings compares two string slices.
-func equalStrings(a, b []string) bool {
-	if len(a) != len(b) {
-		return false
-	}
-	for i := range a {
-		if a[i] != b[i] {
-			return false
-		}
-	}
-	return true
 }

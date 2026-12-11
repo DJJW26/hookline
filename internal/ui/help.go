@@ -3,18 +3,18 @@ package ui
 import (
 	"strings"
 
+	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
 
 	"github.com/DJJW26/hookline/internal/style"
 )
 
 // helpModel renders the "?" overlay: every keyHint from keys.go in a
-// two-column layout, centred. It holds no state; the app treats it as a
-// pure view. Narrow terminals fall back to a single column.
-type helpModel struct{}
+// two-column layout, centred. Narrow terminals fall back to a single column.
+type helpModel struct{ offset int }
 
 // View fits key reference rows into the panel. Narrow layouts scroll.
-func (helpModel) View(st style.Styles, width, height int, offsets ...int) string {
+func (help helpModel) View(st style.Styles, width, height int) string {
 	keyW := 0
 	for _, sec := range helpSections {
 		for _, h := range sec.hints {
@@ -44,10 +44,7 @@ func (helpModel) View(st style.Styles, width, height int, offsets ...int) string
 		right := columnBlock(rows[half:])
 		panel = st.HelpPanel.Render(lipgloss.JoinHorizontal(lipgloss.Top, left, "   ", right))
 	} else {
-		offset := 0
-		if len(offsets) > 0 {
-			offset = min(offsets[0], max(0, len(rows)-avail))
-		}
+		offset := min(help.offset, max(0, len(rows)-avail))
 		panel = st.HelpPanel.Render(columnBlock(rows[offset:min(len(rows), offset+avail)]))
 	}
 
@@ -57,12 +54,27 @@ func (helpModel) View(st style.Styles, width, height int, offsets ...int) string
 	return panel
 }
 
+func (m *Model) updateHelp(shortcut matchedKey) (tea.Model, tea.Cmd) {
+	switch shortcut.id {
+	case "help", "quit", "back":
+		m.mode = m.returnMode()
+	case "move":
+		m.help.offset = max(0, m.help.offset+shortcut.direction())
+	case "page":
+		if shortcut.index < 2 {
+			m.help.offset = max(0, m.help.offset+shortcut.scrollDelta(m.bodyHeight()-4))
+		}
+	}
+	m.clampHelpOffset()
+	return m, nil
+}
+
 func (m *Model) clampHelpOffset() {
 	n := -1
 	for _, section := range helpSections {
 		n += len(section.hints) + 2
 	}
-	m.helpOffset = min(m.helpOffset, max(0, n-max(1, m.bodyHeight()-4)))
+	m.help.offset = min(m.help.offset, max(0, n-max(1, m.bodyHeight()-4)))
 }
 
 // twoColumnFits reports whether splitting rows side-by-side stays within

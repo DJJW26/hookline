@@ -1,11 +1,32 @@
 package replay
 
 import (
+	"errors"
 	"strings"
 	"testing"
 
 	"github.com/DJJW26/hookline/internal/delivery"
 )
+
+func TestExportCurlReturnsTypedErrors(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		d    delivery.Delivery
+		want error
+	}{
+		{"truncated", delivery.Delivery{Method: "POST", Path: "/", Truncated: true}, ErrTruncatedBody},
+		{"binary", delivery.Delivery{Method: "POST", Path: "/", Body: []byte{0}}, ErrCurlBinaryBody},
+		{"HEAD body", delivery.Delivery{Method: "HEAD", Path: "/", Body: []byte("hello")}, ErrCurlHeadBody},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cmd, err := ExportCurl("http://127.0.0.1", tc.d)
+			var exportErr *CurlExportError
+			if cmd != "" || !errors.As(err, &exportErr) || !errors.Is(err, tc.want) {
+				t.Fatalf("ExportCurl = %q, %v, want CurlExportError wrapping %v", cmd, err, tc.want)
+			}
+		})
+	}
+}
 
 func TestShellQuote(t *testing.T) {
 	tests := []struct {

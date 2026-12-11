@@ -76,8 +76,8 @@ func probeStart(t *testing.T, cap *probeCapture, cfg Config) *Listener {
 
 // probeSendRaw dials the listener and writes tmpl (with the @HOST@ marker
 // replaced by the listener's host:port) verbatim to the wire. It returns the
-// status line and full response headers as one lowercase string.
-func probeSendRaw(t *testing.T, l *Listener, tmpl string) (status string, headers string) {
+// response status line.
+func probeSendRaw(t *testing.T, l *Listener, tmpl string) string {
 	t.Helper()
 	u, err := url.Parse(l.URL())
 	if err != nil {
@@ -93,11 +93,10 @@ func probeSendRaw(t *testing.T, l *Listener, tmpl string) (status string, header
 		t.Fatalf("write raw request: %v", err)
 	}
 	br := bufio.NewReader(conn)
-	status, err = br.ReadString('\n')
+	status, err := br.ReadString('\n')
 	if err != nil {
 		t.Fatalf("read status line: %v", err)
 	}
-	var hb strings.Builder
 	for {
 		line, err := br.ReadString('\n')
 		if err != nil {
@@ -106,13 +105,12 @@ func probeSendRaw(t *testing.T, l *Listener, tmpl string) (status string, header
 		if line == "\r\n" || line == "\n" {
 			break
 		}
-		hb.WriteString(line)
 	}
 	_, _ = io.Copy(io.Discard, br)
-	return status, strings.ToLower(hb.String())
+	return status
 }
 
-func TestProbeListenerUnusualMethodsPathsQueries(t *testing.T) {
+func TestListenerUnusualMethodsPathsQueries(t *testing.T) {
 	cap := &probeCapture{}
 	l := probeStart(t, cap, Config{})
 
@@ -174,7 +172,7 @@ func TestProbeListenerUnusualMethodsPathsQueries(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			status, _ := probeSendRaw(t, l, tc.tmpl)
+			status := probeSendRaw(t, l, tc.tmpl)
 			if !strings.Contains(status, "200") {
 				t.Fatalf("status line = %q, want 200", status)
 			}
@@ -196,11 +194,11 @@ func TestProbeListenerUnusualMethodsPathsQueries(t *testing.T) {
 	}
 }
 
-func TestProbeListenerHeaderEdges(t *testing.T) {
+func TestListenerHeaderEdges(t *testing.T) {
 	cap := &probeCapture{}
 	l := probeStart(t, cap, Config{})
 
-	status, _ := probeSendRaw(t, l,
+	status := probeSendRaw(t, l,
 		"GET /hdr HTTP/1.1\r\nHost: @HOST@\r\n"+
 			"X-Dup: one\r\nx-dup: two\r\nX-DUP: three\r\n"+
 			"X-Weird: a\tb \xff\xfe\r\n"+
@@ -235,17 +233,16 @@ func TestProbeListenerHeaderEdges(t *testing.T) {
 	// A NUL inside a header value is rejected by net/http with a 400 before
 	// the capture handler runs; nothing is recorded, nothing panics.
 	before := cap.count()
-	status, _ = probeSendRaw(t, l, "GET /badhdr HTTP/1.1\r\nHost: @HOST@\r\nX-Bad: a\x00b\r\nConnection: close\r\n\r\n")
+	status = probeSendRaw(t, l, "GET /badhdr HTTP/1.1\r\nHost: @HOST@\r\nX-Bad: a\x00b\r\nConnection: close\r\n\r\n")
 	if !strings.Contains(status, "400") {
 		t.Errorf("NUL header status = %q, want 400", status)
 	}
-	time.Sleep(150 * time.Millisecond)
 	if got := cap.count(); got != before {
 		t.Errorf("NUL header request was captured (%d -> %d deliveries)", before, got)
 	}
 }
 
-func TestProbeListenerBodyBoundaries(t *testing.T) {
+func TestListenerBodyBoundaries(t *testing.T) {
 	cap := &probeCapture{}
 	l := probeStart(t, cap, Config{MaxBodyBytes: 16})
 
@@ -294,7 +291,7 @@ func TestProbeListenerBodyBoundaries(t *testing.T) {
 	client.CloseIdleConnections()
 }
 
-func TestProbeListenerChunkedAndGzip(t *testing.T) {
+func TestListenerChunkedAndGzip(t *testing.T) {
 	cap := &probeCapture{}
 	l := probeStart(t, cap, Config{})
 
@@ -356,7 +353,7 @@ func TestProbeListenerChunkedAndGzip(t *testing.T) {
 	}
 }
 
-func TestProbeListenerBurst500(t *testing.T) {
+func TestListenerBurst500(t *testing.T) {
 	cap := &probeCapture{}
 	l := probeStart(t, cap, Config{MaxBodyBytes: 1 << 20})
 
@@ -414,7 +411,7 @@ func TestProbeListenerBurst500(t *testing.T) {
 	}
 }
 
-func TestProbeListenerStopWhileRequestInFlight(t *testing.T) {
+func TestListenerStopWhileRequestInFlight(t *testing.T) {
 	cap := &probeCapture{}
 	l := probeStart(t, cap, Config{})
 
@@ -438,34 +435,29 @@ func TestProbeListenerStopWhileRequestInFlight(t *testing.T) {
 	defer shortCancel()
 	_ = l.Stop(shortCtx)
 
-	// The aborted body may surface as a read error; the handler must not
-	// record a partial delivery.
+	// Wait until the stopped listener has drained before examining captures.
 	_, _ = conn.Write([]byte("hello"))
-	time.Sleep(300 * time.Millisecond)
-	if got := cap.count(); got != 0 {
-		t.Errorf("torn request was captured (%d deliveries), want 0", got)
-	}
-
-	// A second Stop drains cleanly regardless.
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	if err := l.Stop(ctx); err != nil {
-		t.Errorf("second Stop error: %v", err)
+		t.Fatalf("second Stop error: %v", err)
+	}
+	if got := cap.count(); got != 0 {
+		t.Errorf("torn request was captured (%d deliveries), want 0", got)
 	}
 }
 
-// TestProbeListenerUncapturableRequests verifies that malformed paths are
+// TestListenerUncapturableRequests verifies that malformed paths are
 // rejected by net/http before the capture handler runs.
-func TestProbeListenerUncapturableRequests(t *testing.T) {
+func TestListenerUncapturableRequests(t *testing.T) {
 	cap := &probeCapture{}
 	l := probeStart(t, cap, Config{})
 
-	status, _ := probeSendRaw(t, l, "GET /p%zz HTTP/1.1\r\nHost: @HOST@\r\nConnection: close\r\n\r\n")
+	status := probeSendRaw(t, l, "GET /p%zz HTTP/1.1\r\nHost: @HOST@\r\nConnection: close\r\n\r\n")
 	if !strings.Contains(status, "400") {
 		t.Errorf("invalid escape status = %q, want 400", status)
 	}
 
-	time.Sleep(200 * time.Millisecond)
 	if got := cap.count(); got != 0 {
 		t.Errorf("captured %d deliveries from uncapturable requests, want 0", got)
 	}

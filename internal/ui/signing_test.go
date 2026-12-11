@@ -41,8 +41,8 @@ func TestReplaySigningMissingSecretWarnsAndDoesNotSend(t *testing.T) {
 
 	in := testDelivery("POST", "/hooks/stripe", `{"a":1}`)
 	m := newTestApp(t, []delivery.Delivery{in})
-	m.cfg.SignProvider = "stripe" // signing requested...
-	m.cfg.SignSecret = ""         // ...but the secret never made it into the env
+	m.runtime.SignProvider = "stripe" // signing requested...
+	m.runtime.SignSecret = ""         // ...but the secret never made it into the env
 	m.target = srv.URL
 
 	cmd := m.replaySelected(in)
@@ -145,8 +145,8 @@ func TestReplayReSignsEachProvider(t *testing.T) {
 			in := testDelivery("POST", "/hooks/"+provider, string(body))
 			in.Headers[headers[provider]] = []string{stale[provider]} // captured stale signature
 			m := newTestApp(t, []delivery.Delivery{in})
-			m.cfg.SignProvider = provider
-			m.cfg.SignSecret = secrets[provider]
+			m.runtime.SignProvider = provider
+			m.runtime.SignSecret = secrets[provider]
 			m.target = srv.URL
 
 			cmd := m.replaySelected(in)

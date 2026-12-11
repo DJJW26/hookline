@@ -46,7 +46,7 @@ func (m *Model) workspace() workspaceLayout {
 		listH := body.h * 2 / 5
 		layout.list = paneRect{y: body.y, w: w, h: listH}
 		layout.detail = paneRect{y: body.y + listH + 1, w: w, h: body.h - listH - 1}
-	case m.focus == focusDetail || m.mode == modeDiff:
+	case m.focus == focusDetail || m.activeScreen().detail != nil:
 		layout.detail = body
 	default:
 		layout.list = body
@@ -95,14 +95,15 @@ func (m *Model) syncInspector() {
 	if pane.w < 3 || pane.h < 4 {
 		return
 	}
-	if m.mode == modeDiff && m.pending != nil {
-		lines, _ := m.pending.review(m.st, pane.w-2)
-		m.pending.scroll = min(m.pending.scroll, max(0, len(lines)-m.diffContentH()))
-		return
+	screen := m.activeScreen()
+	if screen.inspector != nil {
+		screen.inspector(m, pane)
+	} else if screen.preview {
+		m.syncDeliveryInspector(pane)
 	}
-	if m.mode != modeNormal && !m.hasInlineInput() {
-		return
-	}
+}
+
+func (m *Model) syncDeliveryInspector(pane paneRect) {
 	sel := m.selection()
 	placeholder := m.preview.placeholder != "" && m.detail.cacheKey == m.preview.placeholder
 	m.detail.prepare(m.st, sel, m.replayFor(sel), pane.w, pane.h, placeholder)
@@ -128,11 +129,7 @@ func (m *Model) View() string {
 		if layout.bodyY == 1 && m.hasInlineInput() {
 			frame[0] = m.inputLine()
 		}
-		body := m.bodyView()
-		if m.mode == modeHelp {
-			body = m.help.View(m.st, m.width, layout.bodyH, m.helpOffset)
-		}
-		lines := strings.Split(body, "\n")
+		lines := strings.Split(m.bodyView(), "\n")
 		frame = append(frame, lines[:min(len(lines), layout.bodyH)]...)
 		for len(frame) < layout.bodyY+layout.bodyH {
 			frame = append(frame, "")
@@ -169,7 +166,9 @@ func paneTitle(st style.Styles, title, note string, width int) string {
 func (m *Model) headerLine() string {
 	brand := m.st.Brand.Render(style.GlyphBrand + " hookline")
 	listener := m.st.Idle.Render("[OFFLINE] viewing history")
-	if m.cfg.ListenURL != "" {
+	if m.listenerFailed {
+		listener = m.st.ToastBad.Render("[OFFLINE] listener stopped")
+	} else if m.cfg.ListenURL != "" {
 		addr := strings.TrimPrefix(m.cfg.ListenURL, "http://")
 		badge := m.st.Live.Render("[LIVE]")
 		bind := strings.Trim(m.cfg.Runtime.Bind, "[]")
@@ -197,7 +196,7 @@ func (m *Model) headerLine() string {
 }
 
 func (m *Model) targetLine() string {
-	if m.mode == modeTarget {
+	if m.activeScreen().input == targetInputBand {
 		return m.inputLine()
 	}
 	target := "unset"
@@ -205,8 +204,8 @@ func (m *Model) targetLine() string {
 		target = style.EscapeInline(m.target)
 	}
 	signer := ""
-	if m.cfg.SignProvider != "" {
-		signer = "  " + m.st.TabActive.Render("[SIGN "+style.EscapeInline(m.cfg.SignProvider)+"]")
+	if m.runtime.SignProvider != "" {
+		signer = "  " + m.st.TabActive.Render("[SIGN "+style.EscapeInline(m.runtime.SignProvider)+"]")
 	}
 	tip := m.st.StatusKey.Render(",") + m.st.Status.Render(" settings")
 	limit := max(0, m.width-lipgloss.Width(tip)-lipgloss.Width(signer)-9)
@@ -215,7 +214,7 @@ func (m *Model) targetLine() string {
 }
 
 func (m *Model) filterLine() string {
-	if m.hasInlineInput() && m.mode != modeTarget {
+	if m.activeScreen().input == filterInputBand {
 		return m.inputLine()
 	}
 	filter := m.filterLabel()
@@ -229,27 +228,18 @@ func (m *Model) filterLine() string {
 
 func (m *Model) bodyView() string {
 	layout := m.workspace()
-	if m.mode == modeBodyEditor && m.inlineEditor != nil && layout.bodyH >= 4 {
-		return m.bodyEditorView()
+	if body := m.activeScreen().body; body != nil {
+		return body(m, layout)
 	}
-	if m.mode == modeReplayConfirm && m.pendingReplay != nil {
-		lines, _ := m.replayConfirmLines(m.pendingReplay)
-		return strings.Join(lines, "\n")
-	}
-	if m.mode == modeSettings && m.settings != nil {
-		return m.settingsView(m.width, layout.bodyH)
-	}
-	if m.mode == modeConfirm || m.mode == modeDiscardDraft {
-		title, description := "Clear capture history?", "This removes saved captures and clears the delivery stream."
-		if m.mode == modeDiscardDraft {
-			title, description = "Discard edited draft?", "The original captured delivery stays available."
-		}
-		return m.decisionCard(title, description)
-	}
+	return m.workspaceView(layout)
+}
+
+func (m *Model) workspaceView(layout workspaceLayout) string {
 	if layout.bodyH == 0 {
 		return ""
 	}
 	var list, detail string
+	review := m.activeScreen().detail
 	if layout.list.h > 0 {
 		ls := listState{
 			items:     m.visible(),
@@ -257,16 +247,16 @@ func (m *Model) bodyView() string {
 			filter:    m.filterLabel(),
 			listenURL: m.cfg.ListenURL,
 			replays:   m.replayStatuses(),
+			outcomes:  m.replayByID,
 			unsaved:   m.unsaved,
 		}
-		list = m.list.View(m.st, ls, layout.list.w, layout.list.h, m.focus == focusList && m.mode != modeDiff)
+		list = m.list.View(m.st, ls, layout.list.w, layout.list.h, m.focus == focusList && review == nil)
 	}
 	if layout.detail.h > 0 {
-		if m.mode == modeDiff && m.pending != nil {
-			detail = m.diffView()
+		if review != nil {
+			detail = review(m)
 		} else {
-			sel := m.selection()
-			detail = m.detail.View(m.st, sel, m.replayFor(sel), layout.detail.w, layout.detail.h, m.focus == focusDetail, m.positionMarker)
+			detail = m.deliveryInspectorView(layout.detail)
 		}
 	}
 	switch {
@@ -279,6 +269,11 @@ func (m *Model) bodyView() string {
 	default:
 		return lipgloss.JoinVertical(lipgloss.Left, list, blankLine(m.width), detail)
 	}
+}
+
+func (m *Model) deliveryInspectorView(pane paneRect) string {
+	sel := m.selection()
+	return m.detail.View(m.st, sel, m.replayFor(sel), pane.w, pane.h, m.focus == focusDetail, m.positionMarker)
 }
 
 func (m *Model) decisionCard(title, description string) string {
@@ -294,7 +289,12 @@ func (m *Model) decisionCard(title, description string) string {
 }
 
 func (m *Model) replayStatuses() map[string]int {
-	out := make(map[string]int, len(m.replayByID))
+	out := make(map[string]int, len(m.replayAttempts)+len(m.replayByID))
+	for id, attempts := range m.replayAttempts {
+		if status := lastHTTPAttempt(attempts).StatusCode; status != 0 {
+			out[id] = status
+		}
+	}
 	for id, info := range m.replayByID {
 		out[id] = info.res.StatusCode
 	}
@@ -305,32 +305,15 @@ func (m *Model) replayFor(sel *delivery.Delivery) *replayInfo {
 	if sel == nil {
 		return nil
 	}
-	if info, ok := m.replayByID[sel.ID]; ok {
-		return &info
+	info, live := m.replayByID[sel.ID]
+	info.attempts = m.replayAttempts[sel.ID]
+	if !live {
+		if len(info.attempts) == 0 {
+			return nil
+		}
+		info.res = lastHTTPAttempt(info.attempts)
 	}
-	return nil
-}
-
-func (m *Model) diffView() string {
-	p := *m.pending
-	w, h := m.diffSize()
-	if w < 3 || h < 4 {
-		return ""
-	}
-	inner := w - 2
-	prelude := m.draftPrelude(inner)
-	contentH := max(0, h-3-len(prelude))
-	lines, _ := p.review(m.st, inner)
-	last := max(0, len(lines)-contentH)
-	offset := min(p.scroll, last)
-	note := style.EscapeInline(p.next.Method + " " + p.next.URL())
-	if last > 0 {
-		note = m.positionMarker(float64(offset)/float64(last)) + "  " + note
-	}
-	title := paneTitle(m.st, m.st.PanelTitle.Render(" diff review"), m.st.PanelNote.Render(note), inner)
-	rows := append([]string{title}, prelude...)
-	rows = append(rows, lines[offset:min(len(lines), offset+contentH)]...)
-	return renderPanelRows(m.st, m.st.PanelFocus, rows, inner, h-2)
+	return &info
 }
 
 func (m *Model) detailProgress() (float64, bool) {
@@ -351,7 +334,7 @@ func (m *Model) detailProgress() (float64, bool) {
 }
 
 func (m *Model) hasInlineInput() bool {
-	return m.mode == modeSearch || m.mode == modeTarget || m.mode == modeFixturePath
+	return m.activeScreen().input != noInputBand
 }
 
 func (m *Model) inputLine() string {
@@ -367,10 +350,21 @@ func (m *Model) statusLine() string {
 	left := m.st.Status.Render(fmt.Sprintf("%d deliveries", len(m.items)))
 	if m.toast != nil {
 		left = m.renderToast(*m.toast)
+	} else if batch := m.batchReplay; batch != nil {
+		left = m.st.TabActive.Render(fmt.Sprintf("Batch replay · %d/%d complete", batch.completed, len(batch.items)))
 	} else if motion := m.motionLabel(); motion != "" {
 		left = m.st.TabActive.Render(motion)
+	} else if m.historyLoading {
+		left = m.st.TabActive.Render("Loading older history")
+	} else if m.cfg.StartupWarning != "" {
+		left = m.st.ToastWarn.Render(style.EscapeInline(m.cfg.StartupWarning))
 	}
 	var meta []string
+	if m.cfg.ListenerLogEntries != nil {
+		if n := m.cfg.ListenerLogEntries.Load(); n > 0 {
+			meta = append(meta, m.st.ToastWarn.Render(fmt.Sprintf("listener errors %d", n)))
+		}
+	}
 	if m.cfg.HistoryWriteFailures != nil {
 		if n := m.cfg.HistoryWriteFailures.Load(); n > 0 {
 			meta = append(meta, m.st.ToastWarn.Render(fmt.Sprintf("save errors %d", n)))

@@ -30,6 +30,7 @@ func TestHistoryPermissionMigrationAndRotation(t *testing.T) {
 	}
 	assertPrivate(newDir)
 	assertPrivate(filepath.Join(newDir, fileName))
+	assertPrivate(filepath.Join(newDir, leaseName))
 
 	// The caller may use an existing directory for other data. Opening
 	// history narrows the file mode without modifying the directory mode.
@@ -43,12 +44,39 @@ func TestHistoryPermissionMigrationAndRotation(t *testing.T) {
 	if err := os.Chmod(path, 0o644); err != nil {
 		t.Fatal(err)
 	}
+	legacyBackup := filepath.Join(root, "hookline-20260615-140000.jsonl")
+	manualBackup := filepath.Join(root, "hookline-manual.jsonl")
+	for _, name := range []string{legacyBackup, manualBackup} {
+		if err := os.WriteFile(name, []byte("backup data"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(name, 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	target := filepath.Join(t.TempDir(), "unrelated.jsonl")
+	if err := os.WriteFile(target, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(target, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(target, filepath.Join(root, "hookline-20260615-150000.jsonl")); err != nil {
+		t.Fatal(err)
+	}
 	store, err = Open(root)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer store.Close()
 	assertPrivate(path)
+	assertPrivate(legacyBackup)
+	for _, name := range []string{manualBackup, target} {
+		info, err := os.Stat(name)
+		if err != nil || info.Mode().Perm() != 0o644 {
+			t.Fatalf("unmanaged file %s has unexpected permissions: %v, %v", name, info, err)
+		}
+	}
 	info, err := os.Stat(root)
 	if err != nil {
 		t.Fatal(err)
@@ -75,7 +103,7 @@ func TestOpenRefusesHistorySymlink(t *testing.T) {
 		t.Fatal(err)
 	}
 	if s, err := Open(dir); err == nil {
-		s.Close()
+		_ = s.Close()
 		t.Fatal("opening a dangling history symlink should fail")
 	}
 	if _, err := os.Stat(target); !os.IsNotExist(err) {
@@ -88,7 +116,7 @@ func TestOpenRefusesHistorySymlink(t *testing.T) {
 		t.Fatal(err)
 	}
 	if s, err := Open(dir); err == nil {
-		s.Close()
+		_ = s.Close()
 		t.Fatal("opening a history symlink should fail")
 	}
 	got, err := os.ReadFile(target)

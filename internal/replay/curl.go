@@ -1,52 +1,87 @@
 package replay
 
 import (
+	"errors"
 	"fmt"
 	"net/http"
-	"sort"
 	"strings"
 
 	"github.com/DJJW26/hookline/internal/delivery"
+	"github.com/DJJW26/hookline/internal/httprequest"
 )
+
+var (
+	// ErrCurlBinaryBody reports that an inline shell argument cannot represent the body.
+	ErrCurlBinaryBody = errors.New("binary body")
+	// ErrCurlHeadBody reports that the capture needs direct replay to send a HEAD body.
+	ErrCurlHeadBody = errors.New("HEAD request has a body")
+)
+
+// CurlExportError explains why a request cannot be exported as a command.
+type CurlExportError struct {
+	reason string
+	cause  error
+}
+
+func (e *CurlExportError) Error() string { return "cURL export unavailable: " + e.reason }
+func (e *CurlExportError) Unwrap() error { return e.cause }
 
 // ToCurl renders d as a one-line cURL command targeting baseURL+path+query,
 // ready to paste into a POSIX shell. Request arguments are single-quoted
 // with embedded quotes escaped. When the request cannot be represented by
 // this export, ToCurl returns only a non-executable explanation.
 func ToCurl(baseURL string, d delivery.Delivery) string {
-	if d.Truncated {
-		return "# cURL export unavailable: captured body was truncated. Capture the full request and try again."
+	command, err := ExportCurl(baseURL, d)
+	if err != nil {
+		return "# " + err.Error()
 	}
-	if err := validateRequestTarget(baseURL); err != nil {
-		return "# cURL export unavailable: " + err.Error()
+	return command
+}
+
+// ExportCurl renders a cURL command from the same prepared request used by
+// direct replay, without re-signing. It returns a CurlExportError if unavailable.
+func ExportCurl(baseURL string, d delivery.Delivery) (string, error) {
+	p, err := prepare(baseURL, d, config{}, nil, false)
+	if err != nil {
+		reason := err.Error()
+		if errors.Is(err, ErrTruncatedBody) {
+			reason = "captured body was truncated. Capture the full request and try again."
+		}
+		return "", &CurlExportError{reason: reason, cause: err}
 	}
 	if d.IsBinaryBody() {
-		return fmt.Sprintf("# cURL export unavailable: binary body (%d bytes). Use replay to send the complete payload.", len(d.Body))
+		return "", &CurlExportError{
+			reason: fmt.Sprintf("%s (%d bytes). Use replay to send the complete payload.", ErrCurlBinaryBody, len(p.body)),
+			cause:  ErrCurlBinaryBody,
+		}
 	}
-	if d.Method == http.MethodHead && len(d.Body) > 0 {
-		return "# cURL export unavailable: HEAD request has a body. Use replay to send the complete payload."
+	method := p.request.Method
+	if method == http.MethodHead && len(p.body) > 0 {
+		return "", &CurlExportError{
+			reason: ErrCurlHeadBody.Error() + ". Use replay to send the complete payload.",
+			cause:  ErrCurlHeadBody,
+		}
 	}
 	var sb strings.Builder
 	sb.WriteString("curl --globoff --path-as-is")
-	if d.Method == http.MethodHead {
+	if method == http.MethodHead {
 		sb.WriteString(" --head")
 	} else {
 		sb.WriteString(" -X ")
-		sb.WriteString(shellQuote(d.Method))
+		sb.WriteString(shellQuote(method))
 	}
-	if d.Method == http.MethodOptions && d.Path == "*" {
-		sb.WriteString(" --request-target '*'")
+	u := p.request.URL
+	if p.asteriskForm || u.ForceQuery || strings.Contains(u.EscapedPath(), "%") {
+		// cURL can rewrite percent escapes or drop an empty query in a URL.
+		sb.WriteString(" --request-target ")
+		sb.WriteString(shellQuote(p.RequestTarget()))
 	}
 	sb.WriteString(" --url ")
-	sb.WriteString(shellQuote(RequestURL(baseURL, d)))
-	connection := connectionHeaders(d.Headers)
+	sb.WriteString(shellQuote(p.URL()))
 	hasContentType := false
-	for _, name := range sortedHeaderNames(d.Headers) {
-		if stripHeader(name, connection) {
-			continue
-		}
-		for _, v := range d.Headers[name] {
-			hasContentType = hasContentType || strings.EqualFold(name, "Content-Type")
+	for _, name := range httprequest.SortedHeaderNames(p.request.Header) {
+		for _, v := range p.request.Header[name] {
+			hasContentType = hasContentType || name == "Content-Type"
 			sb.WriteString(" -H ")
 			header := name + ": " + v
 			if v == "" {
@@ -56,30 +91,19 @@ func ToCurl(baseURL string, d delivery.Delivery) string {
 			sb.WriteString(shellQuote(header))
 		}
 	}
-	if len(d.Body) > 0 {
+	if len(p.body) > 0 {
 		// cURL's data flags would otherwise invent a form content type.
 		if !hasContentType {
 			sb.WriteString(" -H 'Content-Type:'")
 		}
-		if d.Body[0] == '@' {
+		if p.body[0] == '@' {
 			sb.WriteString(" --data-raw ")
 		} else {
 			sb.WriteString(" --data-binary ")
 		}
-		sb.WriteString(shellQuote(string(d.Body)))
+		sb.WriteString(shellQuote(string(p.body)))
 	}
-	return sb.String()
-}
-
-// sortedHeaderNames returns the header names in d.Headers in sorted order so
-// rendered commands are deterministic.
-func sortedHeaderNames(h map[string][]string) []string {
-	names := make([]string, 0, len(h))
-	for k := range h {
-		names = append(names, k)
-	}
-	sort.Strings(names)
-	return names
+	return sb.String(), nil
 }
 
 // shellQuote wraps s in single quotes so a shell treats it literally. An
