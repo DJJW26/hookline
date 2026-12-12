@@ -3,7 +3,7 @@
 Hookline is a local-first Go CLI and terminal UI for capturing webhooks,
 inspecting deliveries, replaying exact or edited requests, and turning
 reviewed captures into repeatable tests. The module is
-`github.com/DJJW26/hookline`. The checkout supports Go 1.24.0 and later.
+`github.com/DJJW26/hookline`. The checkout supports Go 1.24.2 and later.
 The release workflow builds with the Go toolchain pinned in `go.mod`.
 
 Check the latest published release and its tag when documenting what
