@@ -7,6 +7,8 @@ updates:
     groups:
       go-modules:
         patterns: ["*"]
+        # Review Go minimum changes from x/sys separately.
+        exclude-patterns: ["golang.org/x/sys"]
   - package-ecosystem: github-actions
     directory: /
     schedule:
