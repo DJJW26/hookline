@@ -1,6 +1,6 @@
 module github.com/DJJW26/hookline
 
-go 1.24.2
+go 1.26.0
 
 toolchain go1.27.5
 
@@ -11,7 +11,7 @@ require (
 	github.com/charmbracelet/lipgloss v1.1.1
 	github.com/charmbracelet/x/ansi v0.12.1
 	github.com/muesli/termenv v0.16.0
-	golang.org/x/sys v0.38.0
+	golang.org/x/sys v0.51.0
 )
 
 require (
