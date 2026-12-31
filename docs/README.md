@@ -14,6 +14,7 @@
 | Which architecture audit findings have regression coverage? | [Architecture audit status](AUDIT_STATUS.md) |
 | What did we decide about MCP and package distribution? | [Roadmap decisions](ROADMAP_DECISIONS.md) |
 | How do I report a security issue? | [Security policy](../SECURITY.md) |
+| How does Hookline store, retain, export, and send data? | [Privacy policy](../PRIVACY.md) |
 
 The [released limits table](../README.md#capture-limits) describes v0.4.0.
 Keep current numeric limits in the source guide instead of repeating them
