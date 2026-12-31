@@ -31,3 +31,7 @@ backport or response-time policy.
 - Captured bodies, headers, fixture files, and targets are untrusted input.
 - Replaying or exporting requests can disclose captured credentials to the
   chosen destination or clipboard; review them and use test secrets.
+
+For full details on local capture storage, retention, backup rotation,
+diagnostics, secret handling, exports, and outbound transmission, see the
+[privacy policy](PRIVACY.md).

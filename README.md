@@ -276,7 +276,7 @@ If you're actively debugging webhooks, help test Hookline in a two-week
 developer pilot. [Pilot invitation](https://github.com/DJJW26/hookline/issues/5)
 
 See [the documentation map](docs/README.md), [contributor guide](CONTRIBUTING.md),
-[security policy](SECURITY.md), and [the workplan](docs/WORKPLAN.md) for release work and pilot goals, and
+[security policy](SECURITY.md), [privacy policy](PRIVACY.md), and [the workplan](docs/WORKPLAN.md) for release work and pilot goals, and
 [the architecture](docs/ARCHITECTURE.md) for how Hookline works.
 
 Tagged builds are packaged with GoReleaser. The demo uses only localhost

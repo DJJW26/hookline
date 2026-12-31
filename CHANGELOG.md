@@ -5,6 +5,12 @@ Earlier releases retain their [GitHub release history](https://github.com/DJJW26
 
 ## [Unreleased]
 
+### Added
+
+- Dedicated [privacy policy](PRIVACY.md) covering local capture storage,
+  retention and deletion, backup rotation, diagnostics, secret handling,
+  clipboard and fixture exports, and outbound replay and forwarding.
+
 ### Changed
 
 - Updated the Charm terminal libraries and `golang.org/x/sys`. Source builds
